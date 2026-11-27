@@ -40,14 +40,19 @@ def parser():
         item.add_argument("source")
         if name == "import":
             item.add_argument("--model")
-    entries = group("instance", "Manage stable CLI instance UUIDs")
+    entries = group("instance", "Manage CLI and Azki Simulator instances")
     item = entries.add_parser("create")
     item.add_argument("alias")
     item.add_argument("--profile", required=True)
+    item.add_argument("--no-sync-app", action="store_true")
     entries.add_parser("list")
+    entries.add_parser("sync")
+    item = entries.add_parser("delete")
+    item.add_argument("target")
+    item.add_argument("--keep-app", action="store_true")
     entries.add_parser("show").add_argument("target")
     item = lifecycle("up", "Prepare and start an owned session")
-    item.add_argument("--profile", help="Use an ephemeral alias with this exact profile")
+    item.add_argument("--profile", help="Override the selected profile or use an ephemeral alias")
     item.add_argument("--gdb", action="store_true")
     item.add_argument("--gdb-port", type=int)
     item.add_argument("--gdb-wait", action="store_true")
@@ -68,8 +73,9 @@ def parser():
     timeout(item, 150)
     top.add_parser("ps", help="List active and retained sessions").add_argument("--discover", action="store_true")
     lifecycle("status", "Read session state")
-    item = top.add_parser("attach", help="Borrow a GUI session by absolute directory or discoverable UUID")
-    item.add_argument("source")
+    item = top.add_parser("attach", help="Borrow running GUI sessions by name, UUID, or absolute directory")
+    item.add_argument("source", nargs="?")
+    item.add_argument("--auto", action="store_true")
     item.add_argument("--alias")
     lifecycle("detach", "Remove a borrowed session from the registry")
 
@@ -188,10 +194,14 @@ def run(sim, args):
         return sim.firmware(act, getattr(args, "source", None), getattr(args, "model", None))
     if cmd == "instance":
         if act == "create":
-            return sim.registry.create(args.alias, args.profile)
+            return sim.instances.create(args.alias, args.profile, sync=not args.no_sync_app)
         if act == "show":
-            return sim.registry.instance(target)
-        return {"instances": list(sim.registry.read()["instances"].values())}
+            return sim.instances.resolve(target)
+        if act == "sync":
+            return sim.instances.sync()
+        if act == "delete":
+            return sim.delete_instance(target, keep_app=args.keep_app)
+        return {"instances": sim.instances.list()}
     if cmd == "up":
         if target is None:
             raise AtlasError("usage", "up requires an alias or instance UUID", exit_code=2)
@@ -208,7 +218,7 @@ def run(sim, args):
     if cmd == "status":
         return sim.status(target)
     if cmd == "attach":
-        return sim.attach(args.source, args.alias)
+        return sim.attach(args.source, args.alias, auto=args.auto)
     if cmd == "detach":
         return sim.detach(target)
     if cmd == "matrix":
@@ -239,7 +249,7 @@ def run(sim, args):
         if args.output is None or args.seconds is None:
             raise AtlasError("usage", "Timed record requires --output and --seconds", exit_code=2)
 
-    item = sim.registry.session(target)
+    item = sim.resolve_session(target)
     env = env if item["borrowed"] else env.pinned(item["environment"])
     client = sim.client_for(item)
     if cmd == "screenshot":
@@ -264,7 +274,7 @@ def run(sim, args):
         if act == "select":
             return packages.select(client, args.identifier, timeout=args.timeout)
         return packages.uninstall(client, args.identifier, args.fingerprint, timeout=args.timeout)
-    state = sim.status(item["alias"], getattr(args, "timeout", None))
+    state = sim.status_for(item, getattr(args, "timeout", None))
     if cmd == "crash-report":
         return debug.crash_report(env, client, state, args.destination, elf=args.elf)
     if cmd == "wait-log":

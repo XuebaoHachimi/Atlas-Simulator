@@ -12,11 +12,10 @@ import uuid
 from unittest.mock import MagicMock, patch
 import zlib
 
-from support import environment, fixture, make_session, private_file
+from support import environment, fixture, make_session, private_file, simulator_at
 from atlas_sim import AtlasError, write_json
 from atlas_sim import debug, logs, mcp_server, vision
 from atlas_sim.client import Client
-from atlas_sim.session import Simulator
 
 
 class EvidenceTests(unittest.TestCase):
@@ -120,7 +119,7 @@ class EvidenceTests(unittest.TestCase):
         write_json(broker / "config.json", {"version": 1, "id": broker_id, "run": self.run.name, "approvalDigest": digest})
         write_json(broker / "state.json", {"version": 1, "id": broker_id, "run": self.run.name, "state": "running"})
         private_file(self.run, "uart0.log", b"older direct log")
-        sim = Simulator(environment(self.base))
+        sim = simulator_at(self.base)
         sim.registry.attach({"alias": "gui", "id": self.client.id, "borrowed": True,
                              "session": str(self.session), "phase": "attached"})
         raw = {"generation": 4, "hostProcessRunning": True}
@@ -210,9 +209,9 @@ class EvidenceTests(unittest.TestCase):
         private_file(self.run, "uart0.log", data)
         sim = MagicMock()
         sim.env = environment(self.base)
-        sim.client.return_value = self.client
-        sim.registry.session.return_value = {"borrowed": True}
-        sim.status.return_value = self.state
+        sim.client_for.return_value = self.client
+        sim.resolve_session.return_value = {"borrowed": True}
+        sim.status_for.return_value = self.state
         reply = mcp_server.call_tool(sim, {"name": "logs", "arguments": {"name": "uart0.log"}})
         text = reply["content"][0]["text"]
         result = json.loads(text)
@@ -295,7 +294,7 @@ class EvidenceTests(unittest.TestCase):
         pixels = b"\x22\x33\x44" * (width * height)
         header = struct.pack("<8s6I", b"Q66FRAME", 1, 2, width, height, width * 3, 2)
         private_file(self.session, "frame.raw", header + pixels)
-        simulator = Simulator(environment(self.base))
+        simulator = simulator_at(self.base)
         simulator.registry.save_session({"alias": "band", "id": self.client.id, "session": str(self.session),
                                          "phase": "attached", "borrowed": True})
         shutdown = threading.Event()

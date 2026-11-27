@@ -11,12 +11,11 @@ import unittest
 from unittest.mock import MagicMock, patch
 import uuid
 
-from support import environment, fixture, make_session
+from support import environment, fixture, make_session, simulator_at
 from atlas_sim import AtlasError, write_json
 from atlas_sim import cli, gestures, matrix, mcp_server, packages, params, snapshots
 from atlas_sim.client import Client
 from atlas_sim.env import Environment
-from atlas_sim.session import Simulator
 
 
 class PackageTests(unittest.TestCase):
@@ -221,7 +220,7 @@ class InputTests(unittest.TestCase):
 class SnapshotParamsTests(unittest.TestCase):
     def test_snapshot_and_instance_parameters_use_exact_arguments(self):
         with fixture() as directory:
-            sim = Simulator(environment(Path(directory).resolve()))
+            sim = simulator_at(Path(directory).resolve())
             item = sim.registry.create("band", "profile")
             with patch("atlas_sim.env.Environment.call", return_value={"ok": True}) as call:
                 snapshots.snapshot(sim, "save", "band", "saved", force=True, timeout=360)
@@ -240,7 +239,7 @@ class MatrixMcpTests(unittest.TestCase):
     def test_matrix_finishes_other_devices_and_reports_required_failure(self):
         with fixture() as directory:
             root = Path(directory).resolve()
-            sim = Simulator(environment(root))
+            sim = simulator_at(root)
             rows = [{"model": model, "profile": "profile-" + model,
                      "steps": [{"action": "tap", "x": 1, "y": 1}]} for model in matrix.GEOMETRY]
             started = threading.Barrier(5)
@@ -280,7 +279,7 @@ class MatrixMcpTests(unittest.TestCase):
     def test_failed_preflight_creates_reports_without_launch(self):
         with fixture() as directory:
             root = Path(directory).resolve()
-            sim = Simulator(environment(root))
+            sim = simulator_at(root)
             with patch.object(sim, "up") as up:
                 result = matrix.run(sim, root / "absent.json", root / "out")
             up.assert_not_called()
@@ -293,7 +292,7 @@ class MatrixMcpTests(unittest.TestCase):
             self.assertEqual((parsed.command, parsed.action, parsed.recipe), ("matrix", "run", "recipe.json"))
         with fixture() as directory:
             root = Path(directory).resolve()
-            sim = Simulator(environment(root))
+            sim = simulator_at(root)
             self.assertFalse(sim.env.library.exists())
             rows = [{"model": model, "profile": "profile-" + model,
                      "steps": [{"action": "tap", "x": 1, "y": 1}]} for model in matrix.GEOMETRY]
@@ -368,7 +367,7 @@ class MatrixMcpTests(unittest.TestCase):
     def test_mcp_framing_and_shared_failure(self):
         sim = MagicMock()
         sim.status.return_value = {"state": "running"}
-        sim.registry.session.return_value = {"borrowed": True}
+        sim.resolve_session.return_value = {"borrowed": True}
         commands = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -394,7 +393,7 @@ class MatrixMcpTests(unittest.TestCase):
             image = b"\x89PNG\r\n\x1a\n"
             file.write_bytes(image)
             sim = MagicMock()
-            sim.registry.session.return_value = {"borrowed": True}
+            sim.resolve_session.return_value = {"borrowed": True}
             with patch("atlas_sim.vision.capture", return_value={"path": str(file)}):
                 reply = mcp_server.call_tool(sim, {"name": "screenshot", "arguments": {"output": str(file)}})
             self.assertEqual(base64.b64decode(reply["content"][0]["data"]), image)

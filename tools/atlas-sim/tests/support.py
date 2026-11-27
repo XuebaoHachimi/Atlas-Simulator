@@ -7,7 +7,9 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from atlas_sim import write_json
+from atlas_sim.app_store import AppStore
 from atlas_sim.env import Environment
+from atlas_sim.session import Simulator
 
 
 def fixture():
@@ -18,6 +20,10 @@ def fixture():
 def environment(root):
     base = Environment.discover()
     return Environment(base.engine, root / "library", base.runtime, root / "registry", Path(sys.executable))
+
+
+def simulator_at(root):
+    return Simulator(environment(root), AppStore(root / "app-instances"))
 
 
 def make_session(root, geometry=(192, 490)):

@@ -321,9 +321,9 @@ def record(env, client, output, *, seconds=None, fps=10, mask=False, keyframes_d
 def record_start(simulator, target, output, *, fps=10, mask=False, keyframes_dir=None):
     from .session import process_identity
 
-    item = simulator.registry.session(target)
+    item = simulator.resolve_session(target)
     with simulator.registry.lock("lifecycle:" + item["alias"]):
-        current = simulator.registry.session(item["alias"])
+        current = item if item["borrowed"] else simulator.registry.session(item["alias"])
         if current.get("id") != item.get("id"):
             raise AtlasError("stale_generation", "Session was replaced")
         client = simulator.client_for(current)
@@ -406,13 +406,14 @@ def record_stop(simulator, record_id=None, *, timeout=50):
 
 
 def _worker(job):
+    from .env import Environment
     from .session import Simulator
 
     try:
         spec = local_json(job, "spec.json")
-        simulator = Simulator()
+        simulator = Simulator(Environment.discover().pinned(spec["environment"]))
         client = simulator.client_for(spec["item"])
-        result = record(simulator.env.pinned(spec["environment"]), client, spec["output"],
+        result = record(simulator.env, client, spec["output"],
                         fps=spec["fps"], mask=spec["mask"], keyframes_dir=spec["keyframes_dir"],
                         binding=tuple(spec["binding"]), stop=lambda: (job / "stop.json").exists())
     except (AtlasError, OSError, ValueError) as error:

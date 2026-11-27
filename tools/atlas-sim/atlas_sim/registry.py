@@ -8,6 +8,7 @@ import stat
 import uuid
 
 from . import AtlasError, local_json, private_dir, write_json
+from .app_store import uuid_key
 
 _ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
@@ -56,10 +57,15 @@ class Registry:
         try:
             value = local_json(self.home, self.file.name, 16 << 20)
         except FileNotFoundError:
-            return {"version": 1, "instances": {}, "sessions": {}, "transactions": {}, "records": {}}
+            value = {"version": 1, "instances": {}, "sessions": {}, "transactions": {}, "records": {}}
         if value.get("version") != 1 or any(not isinstance(value.get(key), dict)
                 for key in ("instances", "sessions", "transactions", "records")):
             raise AtlasError("invalid_registry", "Registry schema is invalid")
+        for key in ("synced_app_ids", "detached_app_ids"):
+            if not isinstance(value.setdefault(key, []), list):
+                raise AtlasError("invalid_registry", "Registry synchronization baseline is invalid")
+        if not isinstance(value.setdefault("deleted_app_ids", {}), dict):
+            raise AtlasError("invalid_registry", "Registry deletion history is invalid")
         return value
 
     @contextmanager
@@ -96,23 +102,28 @@ class Registry:
     def _resolve(self, data, table, target):
         if target is None and table == "sessions" and len(data[table]) == 1:
             target = next(iter(data[table]))
-        matches = self._matches(data, {target}) if target is not None else []
+        matches = self._matches(data, {target, uuid_key(target)}) if target is not None else []
         chosen = [(key, row) for kind, key, row in matches if kind == table]
+        if not chosen and table == "sessions":
+            instances = [entry for entry in matches if entry[0] == "instances"]
+            chosen = [(key, item) for key, item in data["sessions"].items()
+                      if any(self._instance_owner(entry, item) for entry in instances)]
         if not chosen:
             code = "session_not_found" if table == "sessions" else "instance_not_found"
             raise AtlasError(code, f"Select an unambiguous target; target={target!r}")
         if len(chosen) != 1:
             self._check(matches, ambiguous=True)
         key, row = chosen[0]
-        instance = data["instances"].get(key)
-        session = data["sessions"].get(key)
         allowed = {(table, key)}
         tokens = self._tokens(key, row)
-        if (instance and session and isinstance(instance.get("uuid"), str)
-                and instance["uuid"] == session.get("instance_id")
-                and instance.get("alias") == session.get("alias") == key):
-            allowed = {("instances", key), ("sessions", key)}
-            tokens = self._tokens(key, instance) | self._tokens(key, session)
+        candidates = self._matches(data, tokens)
+        for kind, name, other in candidates:
+            if kind == table:
+                continue
+            instance, item = (other, row) if kind == "instances" else (row, other)
+            if self._instance_owner(("instances", instance["alias"], instance), item):
+                allowed.add((kind, name))
+                tokens |= self._tokens(name, other)
         candidates = self._matches(data, tokens)
         if any((kind, name) not in allowed for kind, name, _ in candidates):
             self._check(candidates, ambiguous=True)
@@ -132,11 +143,21 @@ class Registry:
     def session(self, target=None):
         return self._resolve(self.read(), "sessions", target)
 
-    def attach(self, item):
+    def attach(self, item, *, replacing=None):
         name = item["alias"]
         with self.edit() as data:
-            self._check(self._matches(data, self._tokens(name, item)))
+            if replacing is not None:
+                old = data["sessions"].get(name)
+                if old and (old.get("id"), old.get("session")) == replacing and old.get("borrowed"):
+                    del data["sessions"][name]
+            candidates = self._matches(data, self._tokens(name, item))
+            previous = data["sessions"].get(name)
+            same = (previous and previous.get("borrowed") and item.get("borrowed")
+                    and previous.get("id") == item.get("id") and previous.get("session") == item.get("session"))
+            self._check([entry for entry in candidates if not self._instance_owner(entry, item)
+                         and not (same and entry[:2] == ("sessions", name))])
             data["sessions"][name] = item
+        return item
 
     def claim_session(self, item):
         """Reserve an alias before preparing resources, under the registry lock."""
@@ -149,8 +170,15 @@ class Registry:
     @staticmethod
     def _instance_owner(entry, item):
         table, key, row = entry
-        return (table == "instances" and key == item["alias"] == row.get("alias")
-                and isinstance(item.get("instance_id"), str) and item["instance_id"] == row.get("uuid"))
+        if table != "instances" or not isinstance(item.get("instance_id"), str) or item["instance_id"] != row.get("uuid"):
+            return False
+        name, identifier = item["alias"], item["instance_id"]
+        allowed = {identifier}
+        if key == name == row.get("alias"):
+            allowed.add(key)
+        return ((item.get("borrowed") or key == name == row.get("alias"))
+                and item.get("id") not in Registry._tokens(key, row)
+                and (Registry._tokens(key, row) & Registry._tokens(name, item)) <= allowed)
 
     def save_session(self, item):
         name = item["alias"]

@@ -1,0 +1,576 @@
+import fcntl
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import patch
+import uuid
+
+from support import fixture, make_session, simulator_at
+
+from atlas_sim import AtlasError, write_json
+from atlas_sim import cli, params
+from atlas_sim.app_store import APPLE_EPOCH, MAX_BYTES, AppStore, FILENAME, _Transaction
+from atlas_sim.ownership import InstanceOccupancy
+from atlas_sim.session import process_identity
+
+PROFILE = "miwear.watch.q66@1.2.0"
+OTHER_PROFILE = "miwear.watch.q66@1.2.1"
+MODEL = PROFILE.split("@")[0]
+COMMAND = Path(__file__).resolve().parents[1] / "bin/atlas-sim"
+
+
+class AppFixture(unittest.TestCase):
+    def setUp(self):
+        temp = fixture()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.sim = simulator_at(self.root)
+        self.store = self.sim.app_store
+        tmp = patch("atlas_sim.session.TMP_ROOT", self.root)
+        tmp.start()
+        self.addCleanup(tmp.stop)
+
+    def record(self, name="客厅 手环", **fields):
+        identifier = str(uuid.uuid4())
+        row = {"name": name, "model": MODEL, "selectedProfileID": PROFILE, "createdAt": 813025123.9876543, **fields}
+        with self.store.locked(create=True) as store:
+            store.apply({identifier: row})
+        return identifier
+
+    def invoke(self, *args):
+        parsed = cli.parser().parse_args(cli._global_options(list(args)))
+        return cli.run(self.sim, parsed)
+
+    def real_cli(self, *args, separate_home=False):
+        environ = {**os.environ, "ATLAS_SIM_APP_INSTANCES": str(self.store.root),
+                   "ATLAS_SIM_ENGINE": str(self.root / "fake-engine"),
+                   "ATLAS_SIM_HOME": str(self.root / "second-registry" if separate_home else self.sim.env.home),
+                   "ATLAS_SIM_LIBRARY": str(self.sim.env.library), "ATLAS_SIM_RUNTIME": str(self.sim.env.runtime)}
+        result = subprocess.run([str(COMMAND), "--json", *args], env=environ, capture_output=True, text=True, timeout=5)
+        return result.returncode, json.loads(result.stdout)
+
+
+class AppStoreTests(AppFixture):
+    def test_records_round_trip_every_optional_field_without_clobbering(self):
+        identity = {"serial": "AZKI-112233", "address": "02:11:22:33:44:55"}
+        key = self.record(skipOOBE=False, selectedProfileID="", bluetoothMode="esp32",
+                          esp32Port="/dev/cu.usbserial-123", virtualIdentity=identity)
+        other = self.record(name="并存 实例", selectedProfileID=None)
+        before = self.store.read()
+        self.assertEqual(before[key], {
+            "id": key.upper(), "name": "客厅 手环", "model": MODEL, "selectedProfileID": "",
+            "createdAt": 813025123.9876543, "skipOOBE": False, "bluetoothMode": "esp32",
+            "esp32Port": "/dev/cu.usbserial-123", "virtualIdentity": identity})
+        with self.store.locked() as transaction:
+            transaction.apply({key.upper(): {"name": "书房 手环"}})
+        after = self.store.read()
+        self.assertEqual(after, {key: {**before[key], "name": "书房 手环"}, other: before[other]})
+        self.assertEqual(stat.S_IMODE(self.store.root.stat().st_mode), 0o700)
+        for name in (FILENAME, ".instances.lock"):
+            self.assertEqual(stat.S_IMODE((self.store.root / name).stat().st_mode), 0o600)
+        for location in (self.store.root, self.store.root / FILENAME):
+            with patch.dict(os.environ, {"ATLAS_SIM_APP_INSTANCES": str(location)}):
+                self.assertEqual(AppStore().read(), after)
+
+    def test_missing_store_is_empty_and_read_does_not_create_it(self):
+        self.assertEqual(self.store.read(), {})
+        self.assertFalse(self.store.root.exists())
+
+    def test_refuses_intermediate_links_and_insecure_roots(self):
+        target = self.root / "target"
+        target.mkdir(mode=0o700)
+        link = self.root / "alias"
+        link.symlink_to(target)
+        with self.assertRaises((AtlasError, OSError)):
+            with AppStore(link / "Instances").locked(create=True):
+                self.fail("the symlink must not be followed")
+        self.assertEqual(list(target.iterdir()), [])
+        self.store.root.mkdir(mode=0o755)
+        with self.assertRaises(AtlasError):
+            self.store.read()
+
+    def test_refuses_hardlinked_records_and_replaced_lock(self):
+        self.record()
+        filename = self.store.root / FILENAME
+        os.link(filename, self.root / "second-link")
+        with self.assertRaises(AtlasError):
+            self.store.read()
+        (self.root / "second-link").unlink()
+        with self.assertRaisesRegex(AtlasError, "Lock changed"):
+            with self.store.locked():
+                target = self.store.root / ".instances.lock"
+                target.unlink()
+                target.touch(mode=0o600)
+
+    def test_bounds_and_field_validation_preserve_previous_document(self):
+        identifier = self.record()
+        target = self.store.root / FILENAME
+        before = target.read_bytes()
+        for name in ("a/b", "a\\b", "a:b", "a\x1fb", "a\u200db", "界" * 43, " "):
+            with self.subTest(name=name), self.assertRaises(AtlasError):
+                with self.store.locked() as tx:
+                    tx.apply({identifier: {"name": name}})
+        row = self.store.read()[identifier]
+        with self.assertRaises(AtlasError):
+            with self.store.locked() as tx:
+                tx.apply({str(uuid.uuid4()): row for _ in range(129)})
+        self.assertEqual(target.read_bytes(), before)
+        target.write_bytes(b"x" * (MAX_BYTES + 1))
+        with self.assertRaises(AtlasError):
+            self.store.read()
+        self.assertEqual(target.stat().st_size, MAX_BYTES + 1)
+
+    def test_full_stamp_detects_same_inode_same_size_edit(self):
+        identifier = self.record(name="first")
+        target = self.store.root / FILENAME
+        previous = target.stat()
+        duplicate = target.read_bytes().replace(b"first", b"other")
+        with self.assertRaisesRegex(AtlasError, "changed before publication"):
+            with self.store.locked() as tx:
+                target.write_bytes(duplicate)
+                os.utime(target, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                tx.apply({identifier: {"name": "another"}})
+        self.assertEqual(target.read_bytes(), duplicate)
+        self.assertEqual(list(self.store.root.glob(".instances-*.tmp")), [])
+
+    def test_first_publish_never_replaces_a_racing_file(self):
+        from atlas_sim import app_store
+
+        original = app_store._exclusive_publish
+        target = self.store.root / FILENAME
+
+        def published_first(root, name):
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(b'{"version":1,"records":[]}')
+            original(root, name)
+
+        with patch.object(app_store, "_exclusive_publish", side_effect=published_first):
+            with self.assertRaises(FileExistsError):
+                self.record()
+        self.assertEqual(self.store.read(), {})
+        self.assertEqual(list(self.store.root.glob(".instances-*.tmp")), [])
+
+    def test_cross_process_read_modify_write_keeps_both_additions(self):
+        identifier = self.record(name="原始 设备")
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        module = str(COMMAND.parents[1])
+        script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from atlas_sim.app_store import AppStore
+Path(sys.argv[5]).touch()
+with AppStore(sys.argv[2]).locked(create=True) as transaction:
+    transaction.apply({sys.argv[3]: {"name": "子进程 设备", "model": "miwear.watch.q66", "createdAt": 813025123.123},
+                       sys.argv[4]: {"skipOOBE": False}})
+"""
+        ready = self.root / "ready"
+        with self.store.locked() as tx:
+            proc = subprocess.Popen([sys.executable, "-B", "-c", script, module, str(self.store.root), second,
+                                     identifier, str(ready)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                until = time.monotonic() + .7
+                while not ready.exists() and time.monotonic() < until:
+                    time.sleep(.01)
+                self.assertTrue(ready.exists())
+                tx.apply({first: {"name": "父进程 设备", "model": MODEL, "createdAt": 813025123.234},
+                          identifier: {"name": "并发改名"}})
+            except BaseException:
+                proc.kill()
+                proc.communicate()
+                raise
+        _, failure = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0, failure.decode())
+        records = self.store.read()
+        self.assertEqual(set(records), {identifier, first, second})
+        self.assertEqual((records[identifier]["name"], records[identifier]["skipOOBE"]), ("并发改名", False))
+
+    def test_lock_contention_has_a_bounded_retry(self):
+        self.record()
+        with self.store.locked():
+            start = time.monotonic()
+            with self.assertRaises(AtlasError) as error:
+                self.store.read()
+            self.assertEqual(error.exception.code, "app_store_busy")
+            self.assertGreaterEqual(time.monotonic() - start, .95)
+        self.assertEqual(len(self.store.read()), 1)
+
+
+class SynchronizationTests(AppFixture):
+    def test_list_create_and_sync_merge_both_directions(self):
+        app_id = self.record()
+        local = self.invoke("instance", "create", "local-band", "--profile", PROFILE, "--no-sync-app")
+        before = {row["uuid"]: row for row in self.invoke("instance", "list")["instances"]}
+        self.assertEqual((before[app_id]["source"], before[app_id]["display_name"]), ("app", "客厅 手环"))
+        self.assertEqual(before[local["uuid"]]["source"], "cli")
+        self.assertNotIn(local["uuid"], self.store.read())
+        synced = self.invoke("instance", "sync")["instances"]
+        self.assertEqual({row["source"] for row in synced}, {"synced"})
+        self.assertEqual(self.sim.registry.read()["synced_app_ids"], [app_id, local["uuid"]])
+        self.assertEqual(self.sim.registry.instance(app_id)["display_name"], "客厅 手环")
+        with self.store.locked() as store:
+            store.apply({app_id: {"name": "电视柜 手环", "bluetoothMode": "esp32", "selectedProfileID": None}})
+        entry = self.invoke("instance", "show", app_id.upper())
+        self.assertEqual((entry["display_name"], entry["bluetooth_mode"], entry["selected_profile"]),
+                         ("电视柜 手环", "esp32", None))
+        self.assertEqual(self.sim.registry.instance(app_id)["display_name"], "客厅 手环")
+        self.invoke("instance", "sync")
+        self.assertEqual(self.sim.registry.instance(app_id)["display_name"], "电视柜 手环")
+
+    def test_create_retries_after_publication_failure_with_same_uuid(self):
+        with patch.object(_Transaction, "apply", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.invoke("instance", "create", "retry-band", "--profile", PROFILE)
+        saved = self.sim.registry.instance("retry-band")
+        created = self.invoke("instance", "create", "retry-band", "--profile", PROFILE)
+        self.assertEqual(created["uuid"], saved["uuid"])
+        record = self.store.read()[created["uuid"]]
+        self.assertEqual(record["id"], created["uuid"].upper())
+        self.assertAlmostEqual(record["createdAt"], time.time() - APPLE_EPOCH, delta=5)
+
+    def test_keep_app_unlinks_alias_but_retains_app_and_disk(self):
+        created = self.invoke("instance", "create", "band", "--profile", PROFILE)
+        identifier = created["uuid"]
+        disk = self.sim.env.library / "instances" / identifier
+        disk.mkdir(parents=True, mode=0o700)
+        (disk / "saved").write_text("keep")
+        self.assertEqual(self.invoke("instance", "delete", "band", "--keep-app")["status"], "unlinked")
+        self.assertEqual(self.sim.registry.read()["instances"], {})
+        self.assertEqual(self.invoke("instance", "sync")["instances"][0]["source"], "app")
+        self.assertEqual(self.sim.registry.read()["instances"], {})
+        self.assertEqual((disk / "saved").read_text(), "keep")
+        self.assertIn(identifier, self.store.read())
+
+    def test_delete_removes_disk_and_sync_does_not_restore_deleted_ids(self):
+        deleted = self.record(name="待删除 手环")
+        retained = self.record(name="保留 手环")
+        record = self.store.read()[deleted]
+        disk = self.sim.env.library / "instances" / deleted
+        disk.mkdir(parents=True, mode=0o700)
+        (disk / "saved").write_text("content")
+        self.assertEqual(self.invoke("instance", "delete", "待删除 手环")["instance_id"], deleted)
+        self.assertFalse(disk.exists())
+        self.assertEqual(set(self.store.read()), {retained})
+        # A stale writer republishes an explicitly deleted ID.
+        with self.store.locked() as tx:
+            tx.apply({deleted: record})
+        self.invoke("instance", "sync")
+        self.assertEqual(set(self.store.read()), {retained})
+        # Deleting a previously synchronized App-side record also removes its CLI alias.
+        with self.store.locked() as tx:
+            tx.apply({retained: None})
+        self.assertEqual(self.invoke("instance", "sync")["instances"], [])
+        self.assertEqual(self.store.read(), {})
+
+    def test_failed_delete_can_retry_an_app_only_record_by_original_name(self):
+        identifier = self.record(name="待重试 设备")
+        with patch("atlas_sim.ownership._Locked.remove", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.invoke("instance", "delete", "待重试 设备")
+        self.assertNotIn(identifier, self.store.read())
+        self.assertTrue(self.sim.registry.read()["deleted_app_ids"][identifier]["pending"])
+        self.assertEqual(self.invoke("instance", "delete", "待重试 设备")["status"], "deleted")
+        self.assertFalse(self.sim.registry.read()["deleted_app_ids"][identifier]["pending"])
+
+
+class OccupancyAndBootTests(AppFixture):
+    def test_pending_and_runtime_flock_block_up_and_both_delete_modes(self):
+        identifier = self.record()
+        storage = self.sim.env.library / "instances" / identifier / "storage"
+        storage.mkdir(parents=True, mode=0o700)
+        lock = storage / ".lock"
+        lock.touch(mode=0o600)
+        pending = storage / "pending.json"
+        for check in ("pending", "lock"):
+            if check == "pending":
+                write_json(pending, {"sessionRoot": "/private/tmp/azki-b-active/session"})
+            with lock.open("rb") as stream:
+                if check == "lock":
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch("atlas_sim.env.Environment.call") as runtime:
+                    for command in (("up", identifier), ("instance", "delete", identifier),
+                                    ("instance", "delete", identifier, "--keep-app")):
+                        with self.subTest(check=check, command=command), self.assertRaises(AtlasError) as err:
+                            self.invoke(*command)
+                        self.assertEqual(err.exception.code, "instance_busy")
+                    runtime.assert_not_called()
+            pending.unlink(missing_ok=True)
+        self.assertIn(identifier, self.store.read())
+
+    def test_cli_process_identity_matches_and_stale_identity_does_not_block(self):
+        identifier = self.record()
+        owner = InstanceOccupancy(self.sim.env.library, identifier)
+        item = {"session": str(self.root / "nonexistent"), "id": str(uuid.uuid4()), "helper_pid": os.getpid(),
+                "helper_identity": process_identity(os.getpid())}
+        with owner.lock(create=True) as held:
+            held.write(item)
+        self.assertEqual(self.real_cli("up", identifier, separate_home=True)[1]["error"]["code"], "instance_busy")
+        self.assertEqual(self.real_cli("instance", "delete", identifier)[1]["error"]["code"], "instance_busy")
+        with owner.lock() as held:
+            held.write({**item, "helper_identity": {"uid": os.getuid(), "launch": "old PID identity"}})
+        self.assertEqual(self.invoke("instance", "delete", identifier)["status"], "deleted")
+
+    def test_current_native_app_owner_shape_blocks_cli(self):
+        identifier = self.record()
+        occupancy = InstanceOccupancy(self.sim.env.library, identifier)
+        with occupancy.lock(create=True):
+            write_json(occupancy.root / ".owner.json", {
+                "version": 1, "owner": "app", "instanceID": identifier, "library": str(self.sim.env.library),
+                "session": None, "sessionID": None, "helperPID": os.getpid(), "updatedAt": time.time()})
+        self.assertEqual(self.real_cli("up", identifier)[1]["error"]["code"], "instance_busy")
+        self.assertEqual(self.real_cli("instance", "delete", identifier)[1]["error"]["code"], "instance_busy")
+
+    def test_launch_claim_blocks_other_process_until_prepare_unwinds(self):
+        identifier = self.record()
+        occupancy = InstanceOccupancy(self.sim.env.library, identifier)
+
+        def runtime(action, *args, **kwargs):
+            if action == "instance-parameters":
+                return {"start_options": {"skipOOBE": True}}
+            self.assertEqual(action, "prepare-bundled")
+            owner = json.loads((occupancy.root / ".owner.json").read_bytes())
+            self.assertEqual(owner["instanceID"], identifier)
+            self.assertEqual(owner["owner"], "cli")
+            self.assertIsNone(owner["sessionID"])
+            self.assertIsNone(owner["helperPID"])
+            self.assertEqual(owner["session"], str(Path(args[args.index("--session-root") + 1]) / "session"))
+            for command in (("up", identifier), ("instance", "delete", identifier)):
+                code, result = self.real_cli(*command, separate_home=True)
+                self.assertEqual((code, result["error"]["code"]), (1, "instance_busy"))
+            raise AtlasError("staged_stop", "finish the preparation test")
+
+        with patch("atlas_sim.env.Environment.call", side_effect=runtime), self.assertRaisesRegex(AtlasError, "preparation test"):
+            self.invoke("up", identifier)
+        self.assertFalse((occupancy.root / ".owner.json").exists())
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+
+    def test_app_default_profile_and_per_field_boot_precedence(self):
+        identity = {"serial": "FROM-APP", "address": "02:11:22:33:44:55"}
+        identifier = self.record(skipOOBE=False, virtualIdentity=identity)
+        selected = []
+        instance_root = self.sim.env.library / "instances" / identifier
+        external = instance_root / "external-settings.json"
+        runtime_options = {"skipOOBE": True}
+
+        def runtime(action, *args, **kwargs):
+            if action == "instance-parameters":
+                return {"start_options": runtime_options, "model": MODEL}
+            selected.append(args)
+            raise AtlasError("verified", "captured actual prepare parameters")
+
+        with patch("atlas_sim.env.Environment.call", side_effect=runtime):
+            with self.assertRaisesRegex(AtlasError, "captured"):
+                self.invoke("up", identifier)
+            write_json(external, {"schema": 1, "virtualIdentity": {
+                "serial": "FROM-FILE", "address": "02:22:33:44:55:66"}})
+            runtime_options["virtualIdentity"] = json.loads(external.read_text())["virtualIdentity"]
+            with self.assertRaisesRegex(AtlasError, "captured"):
+                self.invoke("up", identifier)
+            write_json(external, {"schema": 1, "skipOOBE": True, "virtualIdentity": runtime_options["virtualIdentity"]})
+            with self.assertRaisesRegex(AtlasError, "captured"):
+                self.invoke("up", identifier, "--profile", OTHER_PROFILE)
+            with self.assertRaisesRegex(AtlasError, "captured"):
+                self.invoke("up", identifier, "--no-skip-oobe", "--virtual-serial", "FROM-CLI",
+                            "--virtual-address", "02:33:44:55:66:77")
+        self.assertEqual([args[args.index("--profile-id") + 1] for args in selected],
+                         [PROFILE, PROFILE, OTHER_PROFILE, PROFILE])
+        self.assertEqual(["--skip-oobe" in args for args in selected], [False, False, True, False])
+        self.assertEqual([args[args.index("--virtual-serial") + 1] for args in selected],
+                         ["FROM-APP", "FROM-FILE", "FROM-FILE", "FROM-CLI"])
+        self.assertTrue(all(args[args.index("--instance-id") + 1] == identifier for args in selected))
+
+    def test_empty_app_profile_requires_explicit_profile_and_esp32_always_refuses(self):
+        identifier = self.record(selectedProfileID="")
+        esp32 = self.record(bluetoothMode="esp32", esp32Port="/dev/cu.port")
+        with patch("atlas_sim.env.Environment.call", side_effect=AtlasError("preflight", "resolved profile")) as runtime:
+            for key, args, code in ((identifier, (), "profile_required"),
+                                    (esp32, ("--profile", PROFILE), "esp32_mode")):
+                with self.subTest(code=code), self.assertRaises(AtlasError) as err:
+                    self.invoke("up", key, *args)
+                self.assertEqual(err.exception.code, code)
+            runtime.assert_not_called()
+            with self.assertRaisesRegex(AtlasError, "resolved profile"):
+                self.invoke("up", identifier, "--profile", OTHER_PROFILE)
+            self.assertEqual(runtime.call_args.args, ("instance-parameters", "--instance-id", identifier,
+                                                      "--profile-id", OTHER_PROFILE))
+
+
+class GuiTests(AppFixture):
+    def gui(self, tag, identifier, *, direct=False, binding=None, status=None, private=True):
+        root = self.root / (("azki-sim-" if direct else "azki-b-") + tag)
+        if not direct:
+            root.mkdir(mode=0o700)
+        session = root if direct else root / "session"
+        manifest = make_session(session)
+        instance_storage = {"instanceID": identifier, "sessionRoot": str(session), "profileID": PROFILE,
+                            "libraryRoot": str(self.sim.env.library)}
+        instance_storage.update(binding or {})
+        write_json(session / "session.json", {**manifest, "profileID": PROFILE, "instanceStorage": instance_storage})
+        if not private:
+            root.chmod(0o755)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        node = session / "control.sock"
+        listener.bind(str(node))
+        node.chmod(0o600)
+        listener.listen()
+        listener.settimeout(.05)
+        state = {"id": manifest["id"], "profileID": PROFILE, "state": "running",
+                 "hostProcessRunning": True, "generation": 21}
+        state.update(status or {})
+        received = []
+        stopped = threading.Event()
+
+        def serve():
+            while not stopped.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with connection, connection.makefile("rb") as stream:
+                    connection.settimeout(.5)
+                    line = stream.readline()
+                    if line:
+                        request = json.loads(line)
+                        received.append(request["command"])
+                        result = {"ok": True, "result": state if request["command"] == "status" else {"value": 46}}
+                        try:
+                            connection.sendall(json.dumps(result).encode() + b"\n")
+                        except BrokenPipeError:
+                            pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def close():
+            stopped.set()
+            thread.join(timeout=1)
+            listener.close()
+
+        self.addCleanup(close)
+        return session, manifest["id"], received
+
+    def test_discovery_uses_exact_library_instance_session_and_profile(self):
+        first = self.record(name="客厅 手环")
+        second = self.record(name="书房 手环")
+        other = str(uuid.uuid4())
+        session, session_id, _ = self.gui("one", first)
+        direct, direct_id, _ = self.gui("two", second, direct=True)
+        _, orphan_id, _ = self.gui("orphan", other)
+        self.gui("other-lib", first, binding={"libraryRoot": str(self.sim.env.library) + "-other"})
+        self.gui("other-case", first, binding={"libraryRoot": str(self.sim.env.library).upper()})
+        self.gui("replace", first, binding={"sessionRoot": str(session)})
+        self.gui("wrong-uuid", first, status={"id": str(uuid.uuid4())})
+        self.gui("wrong-profile", first, status={"profileID": OTHER_PROFILE})
+        self.gui("stopped", first, status={"state": "stopped", "hostProcessRunning": False})
+        self.gui("not-private", first, private=False)
+        (self.root / "azki-b-link").symlink_to(session.parent)
+        rows = {item["id"]: item for item in self.invoke("ps")["sessions"]}
+        self.assertEqual(set(rows), {session_id, direct_id, orphan_id})
+        self.assertEqual(tuple(rows[session_id][field] for field in ("owner", "borrowed", "instance_id", "display_name", "session")),
+                         ("app", True, first, "客厅 手环", str(session)))
+        self.assertEqual((rows[direct_id]["instance_id"], rows[direct_id]["session"]), (second, str(direct)))
+        self.assertEqual((rows[orphan_id]["instance_id"], rows[orphan_id]["display_name"]), (other, None))
+        with self.assertRaises(AtlasError):
+            self.invoke("status", "不存在 手环")
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+
+    def test_same_uid_peer_is_required(self):
+        identifier = self.record()
+        _, _, received = self.gui("peer", identifier)
+        with patch("atlas_sim.client.peer_identity", return_value=(os.getpid(), os.getuid() + 1)):
+            self.assertEqual(self.invoke("ps")["sessions"], [])
+        self.assertEqual(received, [])
+
+    def test_ps_combines_owned_and_discovered_sessions(self):
+        identifier = self.record()
+        _, session_id, _ = self.gui("discover", identifier)
+        owned = {"alias": "owned", "id": str(uuid.uuid4()), "borrowed": False,
+                 "instance_id": None, "session": str(self.root / "owned")}
+        self.sim.registry.claim_session(owned)
+        rows = {item["id"]: item for item in self.invoke("ps")["sessions"]}
+        self.assertEqual((rows[owned["id"]]["owner"], rows[owned["id"]]["display_name"]), ("cli", "owned"))
+        self.assertEqual((rows[session_id]["owner"], rows[session_id]["borrowed"]), ("app", True))
+
+    def test_auto_attach_is_idempotent_and_coexists_with_synchronized_alias(self):
+        identifier = self.record()
+        self.invoke("instance", "sync")
+        instance = self.sim.registry.instance(identifier)
+        session, session_id, _ = self.gui("auto", identifier)
+        first = self.invoke("attach", "--auto")["sessions"]
+        self.assertEqual(first, self.invoke("attach", "--auto")["sessions"])
+        self.assertEqual(first, [self.invoke("attach", "客厅 手环")])
+        self.assertEqual(first, [self.invoke("attach", identifier.upper())])
+        self.assertEqual(first, [self.invoke("attach", str(session.parent))])
+        self.assertEqual(self.sim.registry.session(instance["alias"])["id"], session_id)
+        self.assertEqual(self.sim.registry.instance(identifier)["uuid"], identifier)
+        self.assertEqual(len(self.invoke("ps")["sessions"]), 1)
+
+    def test_explicit_alias_can_share_instance_uuid_and_detach_removes_only_registration(self):
+        identifier = self.record()
+        self.invoke("instance", "sync")
+        session, session_id, received = self.gui("detach", identifier)
+        self.invoke("attach", str(session), "--alias", "gui")
+        instance = self.sim.registry.instance(identifier)
+        self.assertEqual(self.sim.registry.session(instance["alias"])["alias"], "gui")
+        self.assertEqual(self.invoke("detach", "gui")["sessionID"], session_id)
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+        self.assertEqual(self.invoke("status", "客厅 手环")["session"]["id"], session_id)
+        self.assertTrue(received)
+        self.assertEqual(set(received), {"status"})
+
+    def test_restart_replaces_stale_borrowed_handle_without_retargeting_old_session_uuid(self):
+        identifier = self.record()
+        old, old_id, _ = self.gui("previous", identifier)
+        self.invoke("attach", "--auto")
+        (old / "control.sock").unlink()
+        _, new_id, _ = self.gui("restarted", identifier)
+        self.assertEqual(self.invoke("status", "客厅 手环")["id"], new_id)
+        with self.assertRaises(AtlasError):
+            self.invoke("status", old_id)
+        self.assertEqual(self.invoke("attach", "--auto")["sessions"][0]["id"], new_id)
+        self.assertEqual(self.sim.registry.session(identifier)["id"], new_id)
+
+    def test_unregistered_borrowing_and_ownership_gates(self):
+        identifier = self.record()
+        session, session_id, received = self.gui("gate", identifier)
+        self.assertEqual(self.invoke("status", "客厅 手环")["id"], session_id)
+        self.assertEqual(self.invoke("-s", identifier, "adc", "get"), {"value": 46})
+        for command in (("down", "客厅 手环"), ("reboot", identifier.upper()),
+                        ("snapshot", "restore", identifier, "old"), ("instance", "delete", identifier),
+                        ("instance", "delete", identifier, "--keep-app")):
+            with self.subTest(command=command), self.assertRaisesRegex(AtlasError, "original App") as err:
+                self.invoke(*command)
+            self.assertEqual(err.exception.code, "borrowed_session")
+        self.assertFalse(self.sim.registry.read()["sessions"])
+        self.assertTrue((session / "control.sock").exists())
+        self.assertEqual(set(received), {"status", "pmu-adc-get"})
+
+    def test_borrowed_parameters_use_actual_profile_and_unpinned_environment(self):
+        identifier = self.record(selectedProfileID=OTHER_PROFILE)
+        directory, _, received = self.gui("param", identifier)
+        with patch("atlas_sim.env.Environment.call", autospec=True, return_value={"start_options": {}}) as runtime:
+            self.invoke("param", "set", "--instance", "客厅 手环", "boot.skipOOBE", "false")
+            env, *args = runtime.call_args.args
+            self.assertIs(env, self.sim.env)
+            self.assertEqual(args, ["instance-parameters", "--instance-id", identifier, "--profile-id", PROFILE,
+                                    "--session", str(directory), "--set", '{"boot.skipOOBE": false}'])
+        self.assertEqual(params.parameters(self.sim, identifier, live=True), {"value": 46})
+        self.assertIn("live-get", received)
+
+    def test_control_listener_blocks_instance_even_without_valid_helper_pid(self):
+        identifier = self.record()
+        directory, session_id, _ = self.gui("socket-owner", identifier, binding={"libraryRoot": "/not-this-library"})
+        occupancy = InstanceOccupancy(self.sim.env.library, identifier)
+        with occupancy.lock(create=True) as held:
+            held.write({"session": str(directory), "id": session_id})
+        with self.assertRaises(AtlasError) as err:
+            self.invoke("instance", "delete", identifier)
+        self.assertEqual(err.exception.code, "instance_busy")

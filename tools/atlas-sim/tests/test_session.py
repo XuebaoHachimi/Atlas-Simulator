@@ -13,10 +13,11 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-from support import environment, fixture, make_session, private_file
+from support import fixture, make_session, private_file, simulator_at
 from atlas_sim import AtlasError, Deadline, atomic_output, path_contains, private_dir, write_json
 from atlas_sim import logs, snapshots, vision
 from atlas_sim.client import Client, unix_path
+from atlas_sim.ownership import InstanceOccupancy
 from atlas_sim.session import Simulator, _start, reserve
 
 
@@ -89,7 +90,7 @@ class LifecycleTests(unittest.TestCase):
         self.tmp = fixture()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
-        self.sim = Simulator(environment(self.root))
+        self.sim = simulator_at(self.root)
         self.instance = self.sim.registry.create("band", "profile")
         self.transaction = "r-" + "a" * 32
         patched_root = patch("atlas_sim.session.TMP_ROOT", self.root)
@@ -115,6 +116,10 @@ class LifecycleTests(unittest.TestCase):
         self.order = []
 
     def test_down_orders_final_frame_reap_verified_commit_archive_and_release(self):
+        occupancy = InstanceOccupancy(self.sim.env.library, self.instance["uuid"])
+        occupancy.claim(self.item, lambda _: None)
+        owner = occupancy.root / ".owner.json"
+
         def request(cmd, **kwargs):
             self.order.append(cmd)
             return {**self.reaped, "cleanup": "reaped" if cmd == "status" else None}
@@ -122,6 +127,7 @@ class LifecycleTests(unittest.TestCase):
         self.client.request.side_effect = request
         def commit(_env, action, *args, **kwargs):
             self.order.append(action)
+            self.assertTrue(owner.is_file())
             self.assertEqual(args, ("--instance-id", self.instance["uuid"], "--session", self.item["session"]))
             self.assertEqual(_env.pins(), self.item["environment"])
             return {"ok": True, "transactionID": self.transaction, "committed": True}
@@ -139,6 +145,7 @@ class LifecycleTests(unittest.TestCase):
             result = self.sim.down("band", commit=True, tail_frame=self.root / "tail.png", export_logs=self.root / "logs")
         self.assertEqual(self.order, ["frame", "stop", "status", "instance-storage-finish", "export", "retire", "release"])
         self.assertIs(result["committed"], True)
+        self.assertFalse(owner.exists())
         registry = self.sim.registry.read()
         self.assertEqual(registry["sessions"], {})
         self.assertEqual(registry["transactions"][self.transaction]["phase"], "released")
@@ -226,7 +233,7 @@ class LifecycleTests(unittest.TestCase):
         self.client.request.side_effect = request
         with self.assertRaises(KeyboardInterrupt):
             self.sim.down("band", commit=True, export_logs=destination)
-        resumed = Simulator(self.sim.env)
+        resumed = Simulator(self.sim.env, self.sim.app_store)
         resumed.client_for = self.sim.client_for
         with patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction,
                    "committed": True}) as finish, patch.object(resumed, "_retire"), patch.object(resumed, "_release"):
@@ -763,7 +770,7 @@ class PreparationTests(unittest.TestCase):
         tmp = fixture()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        self.sim = Simulator(environment(self.root))
+        self.sim = simulator_at(self.root)
         self.instance = self.sim.registry.create("band", "profile")
         patched_root = patch("atlas_sim.session.TMP_ROOT", self.root)
         patched_root.start()
@@ -945,7 +952,7 @@ class PreparationTests(unittest.TestCase):
         write_json(pending, {**marker, "sessionRoot": str(session)})
         with patch("atlas_sim.env.Environment.call") as runtime, self.assertRaises(AtlasError) as err:
             self.sim.up("band")
-        self.assertEqual(err.exception.code, "session_exists")
+        self.assertEqual(err.exception.code, "instance_busy")
         runtime.assert_not_called()
         self.assertTrue(container.exists())
         write_json(pending, {**marker, "sessionRoot": str(self.root / "another-session")})
@@ -1103,7 +1110,13 @@ class PreparationTests(unittest.TestCase):
             alias = f"boot-{i}"
             self.sim.registry.create(alias, "profile")
             def start(_client, _deadline):
-                self.assertIs(self.sim.registry.session(alias)["start_requested"], True)
+                item = self.sim.registry.session(alias)
+                self.assertIs(item["start_requested"], True)
+                occupancy = InstanceOccupancy(self.sim.env.library, item["instance_id"])
+                with occupancy.lock() as held:
+                    owner = held.read()
+                self.assertEqual((owner["session"], owner["sessionID"], owner["helperPID"]),
+                                 (item["session"], item["id"], 41200))
                 return {"generation": 7}
 
             with self.subTest(alias=alias), patch("atlas_sim.env.Environment.call",

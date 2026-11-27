@@ -17,7 +17,10 @@ import sys
 from . import (DIR_FLAGS, AtlasError, Deadline, local_json, open_regular, path, path_contains, private_dir,
                reap_in_background, write_json)
 from .client import MAX_MESSAGE, Client, is_uuid, socket_info, unix_path
+from .app_store import AppStore, uuid_key
 from .env import Environment
+from .instances import Instances, app_alias, matches_target, visible_instances
+from .ownership import InstanceOccupancy
 from .registry import Registry, alias
 
 TMP_ROOT = Path("/private/tmp")
@@ -82,12 +85,30 @@ def _start(client, deadline):
 def _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, virtual_address):
     options = {"skipOOBE": True}
     if instance:
+        app = instance.get("app_record")
+        directory = env.library / "instances" / instance["uuid"]
+
+        def external():
+            try:
+                return local_json(directory, "external-settings.json", private=True)
+            except FileNotFoundError:
+                return {}
+
+        # Runtime supplies a synthesized skipOOBE default even when no key
+        # was saved. Only the keys actually persisted override an App record.
+        saved = external() if app else None
         result = env.call("instance-parameters", "--instance-id", instance["uuid"],
                           "--profile-id", profile, timeout=deadline.check())
         options = result.get("start_options")
         if not isinstance(options, dict) or type(options.get("skipOOBE")) is not bool:
             raise AtlasError("boot_options_unverified", "Runtime did not report valid persisted startup options")
         options = dict(options)
+        if app:
+            if external() != saved:
+                raise AtlasError("boot_options_changed", "External startup settings changed. Retry up")
+            for key in ("skipOOBE", "virtualIdentity"):
+                if saved.get(key) is None and app.get(key) is not None:
+                    options[key] = app[key]
         model = result.get("model")
     if skip_oobe is not None:
         if type(skip_oobe) is not bool:
@@ -131,10 +152,75 @@ def _verify_virtual_identity(session, binding, expected):
         raise AtlasError("boot_identity_unverified", str(error)) from error
 
 
+def _gui_binding(client, library):
+    binding = client.descriptor.get("instanceStorage")
+    profile = client.descriptor.get("profileID")
+    if (not isinstance(binding, dict) or not is_uuid(binding.get("instanceID"))
+            or not isinstance(profile, str) or not profile
+            or binding.get("profileID") != profile or binding.get("sessionRoot") != str(client.root)
+            or binding.get("libraryRoot") != str(library)
+            or client.descriptor.get("libraryRoot", str(library)) != str(library)):
+        raise AtlasError("invalid_gui_binding", "GUI session is not bound to this Runtime library and profile")
+    return binding["instanceID"], profile
+
+
+def _gui_status(client, library):
+    identifier, profile = _gui_binding(client, library)
+    status = client.request("status", timeout=.35)
+    if (status.get("id") != client.id or status.get("profileID") != profile
+            or status.get("hostProcessRunning") is not True or status.get("state") != "running"
+            or status.get("sessionRoot", str(client.root)) != str(client.root)
+            or status.get("libraryRoot", str(library)) != str(library)):
+        raise AtlasError("inactive_gui_session", "GUI session is stopped or its live identity changed")
+    return identifier, profile
+
+
+def scan_gui_sessions(library, records, data):
+    """Use only same-user GUI directories and live, authenticated Runtime status."""
+    try:
+        roots = sorted(TMP_ROOT.iterdir())
+    except FileNotFoundError:
+        return []
+    mapped = {row["uuid"]: row for row in visible_instances(data, records)}
+    result = []
+    for root in roots:
+        if root.name.startswith("azki-b-"):
+            session = root / "session"
+        elif root.name.startswith("azki-sim-"):
+            session = root
+        else:
+            continue
+        try:
+            with private_dir(root) as held:
+                client = Client(session)
+                identifier, profile = _gui_status(client, library)
+                with private_dir(root) as visible:
+                    if not os.path.samestat(os.fstat(held), os.fstat(visible)):
+                        continue
+                if _gui_binding(Client(session, client.id), library) != (identifier, profile):
+                    continue
+        except (AtlasError, OSError, ValueError, TypeError, RecursionError):
+            continue
+        row = mapped.get(identifier)
+        result.append({"alias": row["alias"] if row else app_alias(data, identifier, client.id), "id": client.id,
+                       "session": str(session), "phase": "attached", "borrowed": True, "owner": "app",
+                       "profile": profile, "instance_id": identifier, "verified_app": True,
+                       "display_name": records.get(identifier, {}).get("name")})
+    return result
+
+
+def _reject_borrowed(item):
+    if item["borrowed"]:
+        raise AtlasError("borrowed_session",
+                         "Borrowed GUI sessions can only be detached here. Perform this operation in the original App")
+
+
 class Simulator:
-    def __init__(self, env=None):
+    def __init__(self, env=None, app_store=None):
         self.env = env or Environment.discover()
         self.registry = Registry(self.env.home)
+        self.app_store = app_store or AppStore()
+        self.instances = Instances(self.app_store, self.registry)
 
     def firmware(self, action="list", source=None, model=None):
         if action == "list":
@@ -149,15 +235,20 @@ class Simulator:
         raise AtlasError("invalid_action", f"Unknown firmware action: {action}", exit_code=2)
 
     def client(self, target=None):
-        return self.client_for(self.registry.session(target))
+        return self.client_for(self.resolve_session(target))
 
     def client_for(self, item):
         if not item.get("id"):
             raise AtlasError("session_unready", "Session preparation did not finish", session=item)
-        return Client(item["session"], item["id"], None if item["borrowed"] else item.get("helper_pid"))
+        client = Client(item["session"], item["id"], None if item["borrowed"] else item.get("helper_pid"))
+        if item.get("verified_app") and _gui_binding(client, self.env.library) != (item["instance_id"], item["profile"]):
+            raise AtlasError("session_replaced", "GUI session instance or profile changed")
+        return client
 
     def status(self, target=None, timeout=None):
-        item = self.registry.session(target)
+        return self.status_for(self.resolve_session(target), timeout)
+
+    def status_for(self, item, timeout=None):
         if item["phase"] in _STOPPED_PHASES:
             state = item["stopped"]
         else:
@@ -165,39 +256,196 @@ class Simulator:
         return {**state, "session": item, "runRoot": state.get("runRoot"),
                 "run_root_present": "runRoot" in state}
 
+    def _discovered(self):
+        with self.app_store.locked() as app:
+            records = app.records if app else {}
+            data = self.registry.read()
+        return data, records, scan_gui_sessions(self.env.library, records, data)
+
+    @staticmethod
+    def _session_matches(item, target):
+        session = Path(item["session"])
+        container = str(session.parent) if session.parent.name.startswith("azki-b-") else None
+        return matches_target(target, item["alias"], item.get("id"), item.get("instance_id"),
+                              item.get("display_name"), item.get("instance_alias"), item["session"], container)
+
+    @staticmethod
+    def _specific_session(item, target):
+        session = Path(item["session"])
+        container = str(session.parent) if session.parent.name.startswith("azki-b-") else None
+        return matches_target(target, item.get("id"), item["session"], container)
+
+    @staticmethod
+    def _choose_session(candidates, target):
+        if not candidates:
+            raise AtlasError("session_not_found", f"No session matches {target!r}")
+        if len(candidates) > 1:
+            raise AtlasError("ambiguous_identity", f"Multiple sessions match {target!r}. Select a session by its UUID",
+                             candidates=candidates)
+        return candidates[0]
+
+    def resolve_session(self, target=None, *, owned=False, registered_only=False):
+        """Resolve registered sessions first, then verified GUI handles for this library."""
+        try:
+            selected = self.registry.session(uuid_key(target))
+        except AtlasError as error:
+            if error.code != "session_not_found":
+                raise
+            selected = None
+        if selected is not None and owned:
+            _reject_borrowed(selected)
+        if (selected is not None and not registered_only and selected.get("verified_app")
+                and not self._specific_session(selected, target)):
+            _, _, discovered = self._discovered()
+            replacements = [item for item in discovered if item["instance_id"] == selected["instance_id"]]
+            if replacements:
+                selected = {**self._choose_session(replacements, target), "alias": selected["alias"]}
+        elif selected is None:
+            data, records, discovered = self._discovered()
+            mapped = {row["uuid"]: row for row in visible_instances(data, records)}
+            sessions = {}
+            active_instances = {item["instance_id"] for item in discovered}
+            active_sessions = {(item["id"], item["session"]) for item in discovered}
+            for item in data["sessions"].values():
+                key = item.get("id"), item["session"]
+                if (not registered_only and item.get("verified_app") and key not in active_sessions
+                        and item.get("instance_id") in active_instances and not self._specific_session(item, target)):
+                    continue
+                row = mapped.get(item.get("instance_id"), {})
+                item = {**item, "display_name": row.get("display_name", item.get("display_name")),
+                        "instance_alias": row.get("alias")}
+                sessions[key] = item
+            if not registered_only:
+                for item in discovered:
+                    key = item["id"], item["session"]
+                    sessions.setdefault(key, item)
+            selected = self._choose_session([item for item in sessions.values()
+                                             if target is None or self._session_matches(item, target)], target)
+            if selected["alias"] in data["sessions"] and data["sessions"][selected["alias"]]["session"] == selected["session"]:
+                self.registry._resolve(data, "sessions", selected["alias"])
+        if owned:
+            _reject_borrowed(selected)
+        return selected
+
     def ps(self, discover=False):
-        result = {"sessions": list(self.registry.read()["sessions"].values())}
+        data, records, discovered = self._discovered()
+        mapped = {row["uuid"]: row for row in visible_instances(data, records)}
+        sessions = []
+        borrowed = {}
+        for item in data["sessions"].values():
+            if item["borrowed"]:
+                borrowed[(item.get("id"), item["session"])] = item
+                continue
+            row = mapped.get(item.get("instance_id"), {})
+            sessions.append({**item, "owner": "cli", "instance_id": item.get("instance_id"),
+                             "display_name": row.get("display_name", item["alias"])})
+        for item in discovered:
+            registered = borrowed.get((item["id"], item["session"]))
+            sessions.append({**item, "alias": registered["alias"]} if registered else item)
+        result = {"sessions": sessions}
         if discover:
-            result["discoverable"] = self.env.call("discover", bundled=False).get("sessions", [])
+            result["discoverable"] = [{**item, "directory": item["session"]} for item in discovered]
         return result
 
-    def attach(self, source, name=None):
-        if not Path(source).expanduser().is_absolute():
-            candidates = self.ps(discover=True)["discoverable"]
-            matches = [row["directory"] for row in candidates if row.get("id") == source]
-            if len(matches) != 1:
-                raise AtlasError("session_not_found", f"Discoverable GUI session not found: {source}")
-            source = matches[0]
-        session = path(source).parent.resolve() / path(source).name
-        client = Client(session)
-        observed = client.request("status")
-        name = alias(name or client.id)
-        item = {"alias": name, "id": client.id, "session": str(session), "phase": "attached",
-                "borrowed": True, "profile": observed.get("profileID"), "instance_id": None}
+    def attach(self, source=None, name=None, *, auto=False):
+        if (auto and (source is not None or name is not None)) or (not auto and source is None):
+            raise AtlasError("usage", "Use attach --auto or attach TARGET [--alias ALIAS]", exit_code=2)
+        data, _, discovered = self._discovered()
+        if auto:
+            for item in discovered:
+                self._choose_session([row for row in discovered if row["instance_id"] == item["instance_id"]],
+                                     item["instance_id"])
+            return {"sessions": [self._attach(item, data) for item in discovered]}
+        expanded = Path(source).expanduser()
+        target = str(expanded) if expanded.is_absolute() else source
+        item = self._choose_session([item for item in discovered if self._session_matches(item, target)], target)
+        return self._attach(item, data, name)
+
+    def _attach(self, item, data, name=None):
+        replacing = None
+        for current in data["sessions"].values():
+            if not current.get("borrowed") or current.get("instance_id") != item["instance_id"]:
+                continue
+            previous = current.get("id"), current["session"]
+            if previous == (item["id"], item["session"]):
+                name = name or current["alias"]
+                break
+            if current.get("verified_app") and name in (None, current["alias"]):
+                with self.registry.lock("lifecycle:" + current["alias"]):
+                    try:
+                        _gui_status(self.client_for(current), self.env.library)
+                    except FileNotFoundError:
+                        replacing = previous
+                    except AtlasError as error:
+                        if error.code not in ("bridge_io", "inactive_gui_session", "invalid_session"):
+                            raise
+                        if error.code != "bridge_io" or not error.details.get("requestMayHaveBeenSent"):
+                            replacing = previous
+                    if replacing:
+                        return self.registry.attach({**item, "alias": current["alias"]}, replacing=replacing)
+        name = alias(name or item["alias"])
         with self.registry.lock("lifecycle:" + name):
-            self.registry.attach(item)
-        return item
+            return self.registry.attach({**item, "alias": name})
 
     def detach(self, target=None):
-        with self._locked_session(target) as item:
+        with self._locked_session(target, owned=False) as item:
             if not item["borrowed"]:
                 raise AtlasError("detach_refused", "Only a currently borrowed session can be detached")
             self.registry.remove_session(item)
         return {"status": "detached", "sessionID": item["id"], "borrowed": True}
 
+    def delete_instance(self, target, *, keep_app=False):
+        with self.app_store.locked() as app, self.registry.lock():
+            data = self.registry._read()
+            records = app.records if app else {}
+            active_gui = scan_gui_sessions(self.env.library, records, data)
+            for item in [*data["sessions"].values(), *active_gui]:
+                if item.get("borrowed") and self._session_matches(item, target):
+                    _reject_borrowed(item)
+            tombstones = data["deleted_app_ids"]
+            try:
+                instance = self.instances.resolve_locked(data, records, target, include_missing=True)
+            except AtlasError as error:
+                pending = [row for key, row in tombstones.items() if row["pending"]
+                           and matches_target(target, key, row["alias"], row["display_name"])]
+                if error.code != "instance_not_found" or keep_app or len(pending) != 1:
+                    raise
+                instance = pending[0]
+            identifier = instance["uuid"]
+            for item in [*data["sessions"].values(), *active_gui]:
+                if item.get("instance_id") == identifier:
+                    _reject_borrowed(item)
+                    raise AtlasError("instance_busy", f"Finish the original CLI session for {identifier} first")
+            occupancy = InstanceOccupancy(self.env.library, identifier)
+            with occupancy.lease(create=not keep_app), occupancy.lock() as held:
+                if held:
+                    held.require_idle(process_identity)
+                if keep_app:
+                    if identifier not in data["detached_app_ids"]:
+                        data["detached_app_ids"].append(identifier)
+                else:
+                    # Leave a durable retry target if a record publication or
+                    # disk cleanup fails after we have checked occupancy.
+                    tombstones[identifier] = {"uuid": identifier, "alias": instance["alias"],
+                                              "display_name": instance["display_name"], "pending": True}
+                    write_json(self.registry.file, data)
+                    if app and identifier in records:
+                        app.apply({identifier: None})
+                    held.remove()
+                    tombstones[identifier]["pending"] = False
+                data["instances"] = {name: row for name, row in data["instances"].items() if row["uuid"] != identifier}
+                data["synced_app_ids"] = [key for key in data["synced_app_ids"] if key != identifier]
+                write_json(self.registry.file, data)
+        return {"status": "unlinked" if keep_app else "deleted", "instance_id": identifier, "keep_app": keep_app}
+
     def up(self, target, *, profile=None, timeout=90, gdb=False, gdb_port=None, gdb_wait=False,
            skip_oobe=None, virtual_serial=None, virtual_address=None):
-        instance = self.registry.instance(target) if profile is None else None
+        try:
+            instance = self.instances.resolve(target)
+        except AtlasError as error:
+            if error.code != "instance_not_found" or profile is None:
+                raise
+            instance = None
         name = instance["alias"] if instance else alias(target)
         with self.registry.lock("lifecycle:" + name):
             return self._up(name, instance, profile, timeout, gdb or gdb_wait or gdb_port is not None, gdb_port, gdb_wait,
@@ -207,21 +455,64 @@ class Simulator:
             skip_oobe=None, virtual_serial=None, virtual_address=None):
         deadline = Deadline(timeout)
         env = env or self.env
-        profile = instance["profile"] if instance else profile
         if gdb_port is not None and (type(gdb_port) is not int or not 0 <= gdb_port <= 65535):
             raise AtlasError("invalid_port", "GDB port must be 0–65535", exit_code=2)
         previous = self.registry.read()["sessions"].get(name)
         if previous is not None:
             previous = self.registry.session(name)
             if not self._clear_clean_preparation(previous):
-                raise AtlasError("session_exists", f"Existing session owns alias {name}", session=previous)
+                code = "session_exists"
+                if previous.get("instance_id"):
+                    if previous["phase"] != "preparing":
+                        code = "instance_busy"
+                    else:
+                        occupancy = self._occupancy(previous)
+                        if occupancy:
+                            try:
+                                with occupancy.lock() as held:
+                                    if held:
+                                        held.require_idle(process_identity)
+                            except AtlasError as error:
+                                if error.code != "instance_busy":
+                                    raise
+                                code = error.code
+                raise AtlasError(code, f"Existing session owns alias {name}", session=previous)
+        with ExitStack() as leases:
+            occupancy = None
+            profile_override = profile
+            if instance:
+                with self.app_store.locked() as app:
+                    data = self.registry.read()
+                    records = app.records if app else {}
+                    instance = self.instances.resolve_locked(data, records, instance["uuid"])
+                    if instance["alias"] != name:
+                        raise AtlasError("instance_changed", "Instance alias changed during launch. Retry up")
+                    record = instance.get("app_record", {})
+                    if record.get("bluetoothMode") == "esp32":
+                        raise AtlasError("esp32_mode", "This instance is bound to ESP32 hardware. Start it in Azki Simulator")
+                    profile = profile or instance["profile"]
+                    if not profile:
+                        raise AtlasError("profile_required", "Pass --profile or select firmware in Azki Simulator first", exit_code=2)
+                    occupancy = InstanceOccupancy(env.library, instance["uuid"])
+                    leases.enter_context(occupancy.lease(create=True))
+                    with occupancy.lock() as held:
+                        held.require_idle(process_identity)
+                    if any(item["instance_id"] == instance["uuid"] for item in scan_gui_sessions(env.library, records, data)):
+                        raise AtlasError("instance_busy", "This instance is running in Azki Simulator")
+            return self._launch(name, instance, profile, deadline, gdb, gdb_port, gdb_wait, env, occupancy,
+                                skip_oobe, virtual_serial, virtual_address, profile_override=profile_override)
+
+    def _launch(self, name, instance, profile, deadline, gdb, gdb_port, gdb_wait, env, occupancy,
+                skip_oobe, virtual_serial, virtual_address, *, profile_override=None):
         options = _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, virtual_address)
         root, nonce, identity = reserve()
         session = root / "session"
         item = {"alias": name, "profile": profile, "instance_id": instance["uuid"] if instance else None,
                 "session": str(session), "container": str(root), "container_identity": identity,
-                "borrowed": False, "phase": "preparing", "start_requested": False, "environment": env.pins(),
+                "borrowed": False, "owner": "cli", "display_name": instance["display_name"] if instance else name,
+                "phase": "preparing", "start_requested": False, "environment": env.pins(),
                 "gdb": {"enabled": gdb, "port": gdb_port, "wait": gdb_wait},
+                "profile_override": profile_override,
                 "boot_overrides": {"skip_oobe": skip_oobe, "virtual_serial": virtual_serial,
                                    "virtual_address": virtual_address}}
         try:
@@ -244,6 +535,8 @@ class Simulator:
                 args += ["--gdb-wait"]
         helper = None
         try:
+            if occupancy:
+                occupancy.claim(item, process_identity)
             prepared = env.call("prepare-bundled", *args, timeout=deadline.check())
             client = Client(session)
             digest = prepared.get("identityDigest")
@@ -268,6 +561,7 @@ class Simulator:
                     raise AtlasError("storage_unavailable", "Runtime did not prepare a verified persistent transaction")
                 if options.get("virtualIdentity"):
                     _verify_virtual_identity(session, binding, options["virtualIdentity"])
+                occupancy.update(item)
             self.registry.save_session(item)
             command = env.command("serve", session, "--no-discovery", "--approved-identity-sha256", digest)
             item["helper_launch_requested"] = True
@@ -283,6 +577,8 @@ class Simulator:
                 raise
             reap_in_background(helper)
             item["helper_identity"] = process_identity(helper.pid)
+            if occupancy:
+                occupancy.update(item)
             self.registry.save_session(item)
             while not (session / "control.sock").exists():
                 if helper.poll() is not None:
@@ -329,14 +625,26 @@ class Simulator:
             return False
         try:
             self._release(item, unprepared=True)
+            self._clear_owner(item)
         except (AtlasError, OSError, ValueError, KeyError):
             return False
         self.registry.remove_session(item)
         return True
 
+    @staticmethod
+    def _occupancy(item):
+        library = item.get("environment", {}).get("library")
+        if library and item.get("instance_id"):
+            return InstanceOccupancy(library, item["instance_id"])
+
+    def _clear_owner(self, item):
+        occupancy = self._occupancy(item)
+        if occupancy:
+            occupancy.clear(item)
+
     @contextmanager
-    def _locked_session(self, target):
-        selected = self.registry.session(target)
+    def _locked_session(self, target, *, owned=True):
+        selected = self.resolve_session(target, owned=owned, registered_only=not owned)
         with self.registry.lock("lifecycle:" + selected["alias"]):
             current = self.registry.session(selected["alias"])
             if (current.get("id"), current["session"]) != (selected.get("id"), selected["session"]):
@@ -348,10 +656,16 @@ class Simulator:
             return self._down(item, commit, tail_frame, export_logs, timeout, discard=discard)
 
     def _down(self, item, commit, tail_frame, export_logs, timeout, *, discard=False):
+        _reject_borrowed(item)
+        with ExitStack() as leases:
+            occupancy = self._occupancy(item)
+            if occupancy:
+                leases.enter_context(occupancy.lease())
+            return self._settle_down(item, commit, tail_frame, export_logs, timeout, discard=discard)
+
+    def _settle_down(self, item, commit, tail_frame, export_logs, timeout, *, discard=False):
         from . import debug, logs, vision
 
-        if item["borrowed"]:
-            raise AtlasError("borrowed_session", "Borrowed GUI sessions can only be detached")
         if (commit and discard) or (discard and not item.get("instance_id")) or (commit and item.get("rollback_accepted")):
             raise AtlasError("invalid_stop_intent", "Choose commit or acknowledged rollback for this instance", exit_code=2)
         deadline = Deadline(timeout)
@@ -469,6 +783,9 @@ class Simulator:
             if item["phase"] != "helper_exited":
                 item["phase"] = "retiring"
                 self.registry.save_session(item)
+                occupancy = self._occupancy(item)
+                if occupancy:
+                    occupancy.retiring(item)
                 self._retire(item, deadline)
                 item["phase"] = "helper_exited"
                 self.registry.save_session(item)
@@ -478,6 +795,7 @@ class Simulator:
                                     final=True, expected=receipt, deadline=deadline)
             self._verify_tail_frame(item)
             self._release(item)
+            self._clear_owner(item)
             self.registry.remove_session(item, phase="released")
             rolled_back = item.get("rollback_accepted", False)
             return {"status": "rolled_back" if rolled_back else "stopped", "hostProcessRunning": False,
@@ -918,15 +1236,15 @@ class Simulator:
 
     def reboot(self, target=None, *, timeout=150, tail_frame=None, export_logs=None):
         with self._locked_session(target) as item:
-            if item["borrowed"] or not item["instance_id"]:
+            if not item["instance_id"]:
                 raise AtlasError("persistent_required", "Reboot requires an owned persistent instance")
-            instance = self.registry.instance(item["instance_id"])
+            instance = self.instances.resolve(item["instance_id"])
             deadline = Deadline(timeout)
             stopped = self._down(item, True, tail_frame, export_logs, deadline.check())
             if stopped.get("committed") is not True:
                 raise AtlasError("commit_unverified", "Reboot requires successful storage commit", receipt=stopped)
             gdb = item["gdb"]
-            launched = self._up(instance["alias"], instance, None, deadline.check(), gdb["enabled"],
+            launched = self._up(instance["alias"], instance, item.get("profile_override"), deadline.check(), gdb["enabled"],
                                 gdb["port"], gdb["wait"], env=self.env.pinned(item["environment"]),
                                 **item.get("boot_overrides", {}))
             return {**launched, "status": "rebooted", "previous": stopped}

@@ -62,8 +62,8 @@ def invoke(simulator, name, arguments):
         return vision.record_start(simulator, target, **kwargs)
     if name == "record_stop":
         return vision.record_stop(simulator, **kwargs)
-    client = simulator.client(target)
-    item = simulator.registry.session(target)
+    item = simulator.resolve_session(target)
+    client = simulator.client_for(item)
     env = simulator.env if item["borrowed"] else simulator.env.pinned(item["environment"])
     if name == "screenshot":
         if "output" not in kwargs:
@@ -75,7 +75,7 @@ def invoke(simulator, name, arguments):
         return getattr(gestures, name)(client, **kwargs)
     if name == "pkg_install":
         return packages.install(env, client, **kwargs)
-    state = simulator.status(target)
+    state = simulator.status_for(item)
     if name == "logs":
         return logs.preview(client, state, env.home, **kwargs)
     if name == "wait_log":
