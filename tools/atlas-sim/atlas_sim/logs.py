@@ -54,6 +54,9 @@ def run_directory(client, status):
                 raise AtlasError("run_root_missing", f"Runtime run directory is missing: {directory}") from None
             yield directory, fd, "status"
         return
+    if status.get("run_root_present", "runRoot" in status):
+        yield None, None, "bridge_limited"
+        return
     source = "broker_config"
     try:
         directory = _broker_run(client, status)
@@ -89,7 +92,7 @@ class Cursor:
         self.missing_verified = True
         self.complete = fd is not None
         self.skipped = 0
-        self.checked_legacy = False
+        self.legacy_window = None
 
     def read(self, timeout=None):
         if self.fd is None:
@@ -123,18 +126,13 @@ class Cursor:
             self.missing_verified = False
             return b"", False, False
         args = {"name": self.name, "stream": True, "limit": CHUNK}
-        if self.stream is not None:
+        if self.legacy_window is not None:
+            args = {"name": self.name}
+        elif self.stream is not None:
             args["cursor"] = {"streamID": self.stream, "offset": self.offset}
         response = self.client.request("logs", args, timeout=timeout)
         if response.get("version") != 2:
-            self.missing_verified = False
-            if self.checked_legacy:
-                return b"", False, False
-            self.checked_legacy = True
-            data = str(response.get("text", "")).encode()
-            self.missing = not bool(data)
-            self.offset = len(data)
-            return data, True, False
+            return self._text_window(response)
         if type(response.get("missing")) is not bool or type(response.get("hasMore")) is not bool:
             raise AtlasError("invalid_log_response", "Invalid bridge log response")
         stream = response.get("streamID")
@@ -155,6 +153,22 @@ class Cursor:
         self.skipped += skipped
         self.stream, self.offset = response.get("streamID"), next_offset
         return data, changed, response["hasMore"]
+
+    def _text_window(self, response):
+        text = response.get("text")
+        if not isinstance(text, str) or ("missing" in response and type(response["missing"]) is not bool):
+            raise AtlasError("invalid_log_response", "Invalid legacy text response")
+        data = text.encode()
+        previous, was_missing = self.legacy_window, self.missing
+        self.legacy_window = data
+        self.missing_verified = False
+        # Legacy Runtime supplies "truncated" for an existing file, even
+        # when it contains zero bytes. Missing files only supply empty text.
+        self.missing = response.get("missing", not data and "truncated" not in response)
+        self.offset = len(data)
+        if previous is not None and self.missing == was_missing and data.startswith(previous):
+            return data[len(previous):], False, False
+        return data, True, False
 
     def metadata(self):
         return {"missing": self.missing, "missing_verified": self.missing_verified,
@@ -286,7 +300,7 @@ def verify_archive(destination, session_id, generation, *, final=False, expected
     return report
 
 
-def _publish_directory(source, target):
+def publish_directory(source, target):
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform == "darwin":
         result = libc.renameatx_np(-2, os.fsencode(source), -2, os.fsencode(target), 4)
@@ -297,9 +311,14 @@ def _publish_directory(source, target):
     if result:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(target))
+    parent = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
 
 
-def export(client, status, destination, *, deadline=None):
+def export(client, status, destination, *, deadline=None, expected=None):
     destination = destination_path(destination)
     protected = client.root.parent if client.expected_pid is not None else client.root
     if destination.resolve().is_relative_to(protected):
@@ -309,7 +328,7 @@ def export(client, status, destination, *, deadline=None):
         raise AtlasError("generation_unavailable", "Archive requires a verified session generation")
     final = status.get("hostProcessRunning") is False and status.get("cleanup") == "reaped"
     if os.path.lexists(destination):
-        return verify_archive(destination, client.id, generation, final=final, deadline=deadline)
+        return verify_archive(destination, client.id, generation, final=final, expected=expected, deadline=deadline)
     destination.parent.mkdir(parents=True, exist_ok=True)
     report = {"archive_version": 1, "path": str(destination), "session_id": client.id,
               "generation": generation, "final": final, "files": {}}
@@ -319,18 +338,19 @@ def export(client, status, destination, *, deadline=None):
             for name in NAMES:
                 report["files"][name], _ = _copy(client, fd, name, temporary / name, deadline)
             report.update(source=source, complete=fd is not None, ok=fd is not None)
+        if expected is not None:
+            # The original receipt keeps its provenance label. Restoration
+            # must re-establish the same identity, completeness and bytes.
+            if {**report, "source": expected.get("source")} != expected:
+                raise AtlasError("archive_unverified", f"Retained logs differ from the original archive receipt: {destination}")
+            report = expected
         write_json(temporary / "logs.json", report)
         try:
-            _publish_directory(temporary, destination)
+            publish_directory(temporary, destination)
         except OSError as error:
             if error.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                return verify_archive(destination, client.id, generation, final=final, deadline=deadline)
+                return verify_archive(destination, client.id, generation, final=final, expected=expected, deadline=deadline)
             raise
-        parent = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
         return report
     finally:
         if temporary.exists():

@@ -9,11 +9,12 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 
 from . import AtlasError, Deadline, local_json, open_regular, path, private_dir, reap_in_background, write_json
-from .client import Client, unix_path
+from .client import Client, is_uuid, socket_info, unix_path
 from .env import Environment
 from .registry import Registry, alias
 
@@ -82,6 +83,7 @@ def _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, v
         if not isinstance(options, dict) or type(options.get("skipOOBE")) is not bool:
             raise AtlasError("boot_options_unverified", "Runtime did not report valid persisted startup options")
         options = dict(options)
+        model = result.get("model")
     if skip_oobe is not None:
         if type(skip_oobe) is not bool:
             raise AtlasError("invalid_boot_options", "skip_oobe must be boolean", exit_code=2)
@@ -89,11 +91,19 @@ def _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, v
     if virtual_serial is not None or virtual_address is not None:
         options["virtualIdentity"] = {"serial": virtual_serial, "address": virtual_address}
     identity = options.get("virtualIdentity")
-    if identity is not None and (not instance or not isinstance(identity, dict)
-            or not isinstance(identity.get("serial"), str) or not identity["serial"]
-            or not isinstance(identity.get("address"), str)
-            or re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", identity["address"]) is None):
-        raise AtlasError("invalid_boot_options", "Virtual serial and uppercase BT address require an owned persistent instance", exit_code=2)
+    if identity is not None:
+        if not instance or not isinstance(identity, dict) or set(identity) != {"serial", "address"}:
+            raise AtlasError("invalid_boot_options", "A serial and Bluetooth address require an owned persistent instance", exit_code=2)
+        storage = env.module("instance_storage")
+        virtual_profile = storage.virtual_profile(profile)
+        identity_model = virtual_profile[1] if virtual_profile else model or profile.split("@", 1)[0]
+        try:
+            options["virtualIdentity"] = storage.requested_virtual_identity(
+                identity["serial"], identity["address"], identity_model)
+            if options["virtualIdentity"] is None:
+                raise ValueError("Virtual serial and Bluetooth address are required")
+        except ValueError as error:
+            raise AtlasError("invalid_boot_options", str(error), exit_code=2) from error
     return options
 
 
@@ -147,7 +157,8 @@ class Simulator:
             state = item["stopped"]
         else:
             state = self.client_for(item).request("status", timeout=timeout)
-        return {**state, "session": item, "runRoot": state.get("runRoot")}
+        return {**state, "session": item, "runRoot": state.get("runRoot"),
+                "run_root_present": "runRoot" in state}
 
     def ps(self, discover=False):
         result = {"sessions": list(self.registry.read()["sessions"].values())}
@@ -256,11 +267,16 @@ class Simulator:
             command = env.command("serve", session, "--no-discovery", "--approved-identity-sha256", digest)
             item["helper_launch_requested"] = True
             self.registry.save_session(item)
-            with (root / "helper.log").open("xb") as log:
-                helper = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                          start_new_session=True)
+            try:
+                with (root / "helper.log").open("xb") as log:
+                    helper = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                              start_new_session=True)
+                    item.update(helper_pid=helper.pid, phase="serving")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if helper is None:
+                    item["helper_launch_failed"] = True
+                raise
             reap_in_background(helper)
-            item.update(helper_pid=helper.pid, phase="serving")
             item["helper_identity"] = process_identity(helper.pid)
             self.registry.save_session(item)
             while not (session / "control.sock").exists():
@@ -278,7 +294,7 @@ class Simulator:
             item["phase"] = "running"
             self.registry.save_session(item)
             return {"status": "started", "session": item, "state": state, "first_frame_sequence": first_sequence}
-        except (AtlasError, OSError, ValueError, KeyboardInterrupt) as error:
+        except (AtlasError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
             if item["phase"] == "preparing" and self._clear_clean_preparation(item):
                 if isinstance(error, (AtlasError, KeyboardInterrupt)):
                     raise
@@ -301,12 +317,11 @@ class Simulator:
 
     def _clear_clean_preparation(self, item):
         if (item["borrowed"] or item["phase"] != "preparing" or item.get("transaction_id")
-                or item.get("id") or item.get("helper_launch_requested") or item.get("helper_pid")
-                or os.path.lexists(item["session"])):
+                or item.get("helper_launch_requested") or item.get("helper_pid")):
             return False
         try:
             self._release(item, unprepared=True)
-        except (AtlasError, OSError):
+        except (AtlasError, OSError, ValueError):
             return False
         self.registry.remove_session(item)
         return True
@@ -325,7 +340,7 @@ class Simulator:
             return self._down(item, commit, tail_frame, export_logs, timeout, discard=discard)
 
     def _down(self, item, commit, tail_frame, export_logs, timeout, *, discard=False):
-        from . import logs, vision
+        from . import debug, logs, vision
 
         if item["borrowed"]:
             raise AtlasError("borrowed_session", "Borrowed GUI sessions can only be detached")
@@ -335,8 +350,14 @@ class Simulator:
         env = self.env.pinned(item["environment"])
         if self._clear_clean_preparation(item):
             return {"status": "not_started", "committed": False}
-        if tail_frame:
-            item["tail_frame_requested"] = str(path(tail_frame))
+        requested_frame = tail_frame or item.get("tail_frame_requested")
+        if requested_frame:
+            frame_target = logs.destination_path(requested_frame)
+            if frame_target.resolve().is_relative_to(Path(item.get("container") or item["session"])):
+                raise AtlasError("invalid_output", "Write the tail frame outside the owned session container", exit_code=2)
+            if str(frame_target) != item.get("tail_frame_requested") or not frame_target.is_file():
+                item.pop("tail_frame", None)
+            item["tail_frame_requested"] = str(frame_target)
         archives = item.setdefault("archives", {})
         if item.get("logs_requested"):
             archives.setdefault(str(logs.destination_path(item["logs_requested"])), None)
@@ -362,16 +383,25 @@ class Simulator:
                 recovered = None
                 if self._known_unstarted(item):
                     recovered = {"hostProcessRunning": False, "cleanup": "reaped", "never_started": True}
-                elif rollback:
-                    recovered = self._discard_stop(item, env)
+                elif rollback or (item["commit_requested"] and item.get("instance_id")
+                        and (item.get("helper_pid") or os.path.lexists(Path(item["session"]) / "developer-run.json"))):
+                    recovered = self._recover_stopped(item, env)
                 if recovered:
                     item.update(phase="stopped", stopped=recovered, never_started=recovered.get("never_started", False))
                 else:
                     client = self.client_for(item)
-                    if item.get("tail_frame_requested") and not item.get("tail_frame"):
+                    if item.get("tail_frame_requested") and not item.get("tail_frame") and not item.get("stop_requested"):
                         item["tail_frame"] = vision.capture(env, client, item["tail_frame_requested"])
                         self.registry.save_session(item)
                     self._stop(item, client, deadline)
+                self.registry.save_session(item)
+            if item.get("tail_frame_requested") and not item.get("tail_frame"):
+                try:
+                    item["tail_frame"] = debug.capture_retained_frame(
+                        env, self.client_for(item), item["stopped"], item["tail_frame_requested"])
+                except (AtlasError, OSError) as error:
+                    raise AtlasError("tail_frame_unavailable", f"Cannot obtain the requested final frame: {error}",
+                                     reason=getattr(error, "code", "frame_io")) from error
                 self.registry.save_session(item)
             transaction = item.get("transaction_id")
             if discard:
@@ -394,10 +424,11 @@ class Simulator:
                 item.update(commit_receipt=receipt, phase="committed")
                 self.registry.save_session(item)
             for destination, archived in archives.items():
-                if archived is None:
+                if archived is None or not os.path.lexists(destination):
                     if item.get("never_started"):
                         raise AtlasError("archive_unavailable", "No run generation exists to archive")
-                    report = logs.export(self.client_for(item), item["stopped"], destination, deadline=deadline)
+                    report = logs.export(self.client_for(item), item["stopped"], destination,
+                                         deadline=deadline, expected=archived)
                     if report.get("complete") is not True:
                         raise AtlasError("archive_incomplete", "Runtime cannot prove a byte-zero log archive", receipt=report)
                     archives[destination] = report
@@ -453,34 +484,65 @@ class Simulator:
             state = client.request("status", timeout=deadline.check())
         item.update(phase="stopped", stopped=state)
 
-    def _known_unstarted(self, item):
-        root = Path(item["session"])
-        return (item["phase"] in {"prepared", "preparing"} and not item.get("helper_launch_requested")
-                and not item.get("helper_pid") and not os.path.lexists(root / "control.sock")
-                and not os.path.lexists(root / "native-broker") and not any(root.glob("m-*")))
+    @staticmethod
+    def _has_run(session_fd):
+        return any(name in ("control.sock", "native-broker", "developer-run.json") or name.startswith(("m-", "run-"))
+                   for name in os.listdir(session_fd))
 
-    def _discard_stop(self, item, env):
-        """Recover stopped state only with host evidence when the socket is gone."""
+    def _known_unstarted(self, item):
+        if (item["phase"] not in {"prepared", "preparing"} or item.get("helper_pid")
+                or (item.get("helper_launch_requested") and item.get("helper_launch_failed") is not True)):
+            return False
+        try:
+            root = self._container_root(item)
+            with self._container_lease(root, item) as session_fd:
+                return not self._has_run(session_fd)
+        except (AtlasError, OSError, KeyError):
+            return False
+
+    @staticmethod
+    def _control_socket_idle(session, session_fd):
+        if session_fd is None:
+            return True
+        try:
+            socket_info(session_fd)
+        except FileNotFoundError:
+            return True
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(.25)
+            try:
+                probe.connect(str(session / "control.sock"))
+            except (ConnectionRefusedError, FileNotFoundError):
+                return True
+        return False
+
+    def _recover_stopped(self, item, env):
+        """Recover a lost stop response only from validated host evidence."""
         root = Path(item["session"])
-        if os.path.lexists(root / "control.sock") or process_identity(item.get("helper_pid")) is not None:
+        current = process_identity(item.get("helper_pid"))
+        token = item.get("helper_identity")
+        if current is not None and (token is None or current == token):
             return None
-        if (item["phase"] in {"prepared", "preparing"} and not os.path.lexists(root / "native-broker")
-                and not any(root.glob("m-*"))):
-            return {"hostProcessRunning": False, "cleanup": "reaped", "never_started": True}
 
         from . import logs
 
         try:
+            with private_dir(root) as fd:
+                if not self._control_socket_idle(root, fd):
+                    return None
             client = self.client_for(item)
             binding = local_json(root, "instance-storage.json", private=True)
             plan = local_json(root, "backend-plan.json", 16 << 20, private=True)
-            if (plan.get("approvalDigest") != client.descriptor.get("approvalDigest")
+            if (not item.get("transaction_id") or binding.get("transactionID") != item["transaction_id"]
+                    or binding.get("instanceID") != item["instance_id"] or binding.get("sessionRoot") != item["session"]
+                    or binding.get("libraryRoot") != str(env.library)
+                    or plan.get("approvalDigest") != client.descriptor.get("approvalDigest")
                     or plan.get("identity", {}).get("instanceStorage") != binding
                     or plan.get("approvalDigest") != env.module("minative")._digest(plan["identity"])):
                 raise ValueError("Runtime plan no longer matches the owned transaction")
             completed = env.module("developer_storage").read_completion(root, plan, binding)
             state = {"hostProcessRunning": False, "cleanup": "reaped", "generation": item.get("generation"),
-                     "runRoot": str(root / completed["run"])}
+                     "runRoot": str(root / completed["run"]), "host_completion_verified": True}
             with logs.run_directory(client, state):
                 return state
         except (AtlasError, OSError, ValueError, KeyError, TypeError) as error:
@@ -527,28 +589,82 @@ class Simulator:
         while process_identity(pid) == token:
             deadline.pause(.05)
 
-    def _release(self, item, *, unprepared=False):
+    @staticmethod
+    def _container_root(item):
         root = Path(item["container"])
         if (root.parent != TMP_ROOT or not _CONTAINER.fullmatch(root.name)
-                or Path(item["session"]) != root / "session" or not shutil.rmtree.avoids_symlink_attacks):
+                or Path(item["session"]) != root / "session"):
             raise AtlasError("unsafe_release", "Refusing to release a directory outside the Atlas session namespace")
-        if not os.path.lexists(root):
-            return  # Release succeeded before the registry update.
+        return root
+
+    @contextmanager
+    def _container_lease(self, root, item, *, allow_missing_session=False):
         with ExitStack() as stack:
             fd = stack.enter_context(private_dir(root))
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if unprepared:
-                if os.path.lexists(item["session"]):
-                    raise AtlasError("unsafe_release", "A prepared session appeared while claiming the container")
-            else:
-                session_fd = stack.enter_context(private_dir(Path(item["session"])))
-                fcntl.flock(session_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(fd)
             live = root.lstat()
             if [info.st_dev, info.st_ino] != item["container_identity"] or (live.st_dev, live.st_ino) != (info.st_dev, info.st_ino):
                 raise AtlasError("unsafe_release", "Session container identity changed")
-            if os.path.lexists(Path(item["session"]) / "control.sock"):
-                raise AtlasError("unsafe_release", "Helper socket is still present; retaining the session")
+            session = Path(item["session"])
+            session_fd = None
+            if not allow_missing_session or os.path.lexists(session):
+                session_fd = stack.enter_context(private_dir(session))
+                fcntl.flock(session_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info, live = os.fstat(session_fd), session.lstat()
+                if (info.st_dev, info.st_ino) != (live.st_dev, live.st_ino):
+                    raise AtlasError("unsafe_release", "Session identity changed while acquiring its lease")
+            yield session_fd
+
+    def _verify_partial_preparation(self, root, item, session_fd):
+        """Check the exact container under Runtime-compatible exclusive leases."""
+        session = Path(item["session"])
+        if session_fd is not None:
+            if self._has_run(session_fd) or "instance-storage.json" in os.listdir(session_fd):
+                raise AtlasError("unsafe_release", "Preparation has run or owns a prepared storage binding")
+            Client(session, expected_id=item.get("id"))
+        library = item.get("environment", {}).get("library")
+        instance_id = item.get("instance_id")
+        try:
+            owner = local_json(root, ".atlas-owner.json", private=True)
+        except FileNotFoundError:
+            owner = None
+        if owner is not None and owner != {"libraryRoot": library, "instanceID": instance_id}:
+            raise AtlasError("unsafe_release", "Runtime owner record differs from the Atlas registry")
+        if instance_id is None or (library is None and session_fd is None):
+            return
+        if library is None or not is_uuid(instance_id):
+            raise AtlasError("unsafe_release", "Invalid persistent instance identifier")
+        storage = Path(library) / "instances" / instance_id / "storage"
+        try:
+            pending = local_json(storage, "pending.json", private=True)
+        except FileNotFoundError:
+            return
+        source, revision = pending.get("sessionRoot"), pending.get("revision")
+        if (not isinstance(revision, str) or re.fullmatch(r"r-[0-9a-f]{32}", revision) is None
+                or pending.get("phase") not in ("preparing", "guest")
+                or (source is not None and (not isinstance(source, str) or not Path(source).is_absolute()
+                    or ".." in Path(source).parts or str(Path(source)) != source))):
+            raise AtlasError("unsafe_release", "Runtime pending transaction has an unverified session path")
+        if source == str(session) or (source is None and pending.get("sessionWorkDisk") is True):
+            raise AtlasError("unsafe_release", "Runtime pending transaction may own this session")
+
+    def _release(self, item, *, unprepared=False):
+        root = self._container_root(item)
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise AtlasError("unsafe_release", "This platform cannot safely remove a session directory")
+        if not os.path.lexists(root):
+            if unprepared:
+                self._verify_partial_preparation(root, item, None)
+            return  # Release succeeded before the registry update.
+        with self._container_lease(root, item, allow_missing_session=unprepared) as session_fd:
+            if unprepared:
+                self._verify_partial_preparation(root, item, session_fd)
+            session = Path(item["session"])
+            if os.path.lexists(session / "control.sock"):
+                if (not item.get("stopped", {}).get("host_completion_verified")
+                        or not self._control_socket_idle(session, session_fd)):
+                    raise AtlasError("unsafe_release", "Helper socket is still present; retaining the session")
             if sys.version_info >= (3, 11):
                 parent = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:

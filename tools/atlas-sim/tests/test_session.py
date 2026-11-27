@@ -1,9 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import struct
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
@@ -87,13 +90,18 @@ class LifecycleTests(unittest.TestCase):
         self.sim = Simulator(environment(self.root))
         self.instance = self.sim.registry.create("band", "profile")
         self.transaction = "r-" + "a" * 32
-        descriptor = make_session(self.root / "session")
+        patched_root = patch("atlas_sim.session.TMP_ROOT", self.root)
+        patched_root.start()
+        self.addCleanup(patched_root.stop)
+        container, _, identity = reserve()
+        session = container / "session"
+        descriptor = make_session(session)
         self.item = {"alias": "band", "instance_id": self.instance["uuid"], "transaction_id": self.transaction,
                      "id": descriptor["id"], "phase": "running", "borrowed": False,
-                     "session": str(self.root / "session"), "environment": self.sim.env.pins(),
+                     "container": str(container), "container_identity": identity,
+                     "session": str(session), "environment": self.sim.env.pins(),
                      "gdb": {"enabled": False, "port": None, "wait": False}}
         self.sim.registry.save_session(self.item)
-        session = self.root / "session"
         run = session / "m-000000000000"
         run.mkdir(mode=0o700)
         self.raw_log = run / "uart0.log"
@@ -222,6 +230,124 @@ class LifecycleTests(unittest.TestCase):
         self.assertIs(result["committed"], True)
         self.assertEqual((destination / "uart0.log").read_bytes(), b"full log")
         self.assertEqual(result["logs"]["generation"], 5)
+
+    def test_commit_resumes_after_lost_stop_reply_and_dead_helper(self):
+        destination = self.root / "after-helper"
+        scope = self.sim.env.module("developer_storage")
+        native = self.sim.env.module("minative")
+        self._write_rollback()
+        session = Path(self.item["session"])
+        (session / "instance-storage-result.json").unlink()
+        binding = json.loads((session / "instance-storage.json").read_text())
+        plan = {"identity": {"instanceStorage": binding}}
+        plan["approvalDigest"] = native._digest(plan["identity"])
+        self.client.descriptor["approvalDigest"] = plan["approvalDigest"]
+        write_json(session / "session.json", self.client.descriptor)
+        write_json(session / "backend-plan.json", plan)
+        self.item.update(helper_pid=91234, generation=5)
+        self.sim.registry.save_session(self.item)
+        run = self.raw_log.parent
+        result = run / "result.json"
+        host_ids = {"supervisorPID": 99, "runnerPID": 98, "corePID": 97}
+        info = run.stat()
+        identity = {"uid": os.getuid(), "launch": "fixture"}
+        service = {"helper": identity}
+
+        def lose_reply(command, **kwargs):
+            self.assertEqual(command, "stop")
+            write_json(result, {"exit": 0})
+            write_json(run / "runner-process.json", {"pid": host_ids["runnerPID"], "supervisorPID": host_ids["supervisorPID"]})
+            completion = {"version": 1, "mode": "developer-inner-sandbox", "approvalDigest": plan["approvalDigest"],
+                          "sessionID": self.client.id, "transactionID": self.transaction, "run": run.name,
+                          "runDevice": info.st_dev, "runInode": info.st_ino, **host_ids, "exitCode": 0,
+                          "cleanup": "reaped", "state": "exited", "reason": "stopped",
+                          "resultSHA256": hashlib.sha256(result.read_bytes()).hexdigest()}
+            write_json(session / "developer-run.json", completion)
+            # A dead helper can leave a stale but idle socket node.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+                stale.bind(str(session / "control.sock"))
+                (session / "control.sock").chmod(0o600)
+            service["helper"] = None
+            raise KeyboardInterrupt
+
+        self.client.request.side_effect = lose_reply
+        with patch("atlas_sim.session.process_identity", side_effect=lambda _: service["helper"]), \
+             patch.object(scope, "_dead"), patch.object(scope, "_group_members", return_value=[]), \
+             patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction,
+                   "committed": True}) as finish:
+            with self.assertRaises(KeyboardInterrupt):
+                self.sim.down("band", commit=True, export_logs=destination)
+            original = result.read_bytes()
+            result.write_bytes(b"tampered")
+            with self.assertRaises(AtlasError) as err:
+                self.sim.down("band", commit=True)
+            self.assertEqual(err.exception.code, "stop_unverified")
+            finish.assert_not_called()
+            result.write_bytes(original)
+            done = self.sim.down("band", commit=True)
+        self.assertTrue(done["committed"])
+        self.assertEqual((destination / "uart0.log").read_bytes(), b"full log")
+        self.assertFalse(session.exists())
+        self.client.request.assert_called_once()
+        finish.assert_called_once()
+
+    def test_deleted_archive_is_rebuilt_only_if_raw_digests_still_match(self):
+        destination = self.root / "lost-archive"
+
+        def remove_archive(*_):
+            shutil.rmtree(destination)
+
+        with patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction,
+                   "committed": True}) as finish, patch.object(self.sim, "_retire", side_effect=remove_archive):
+            with self.assertRaises(AtlasError):
+                self.sim.down("band", commit=True, export_logs=destination)
+            saved = self.sim.registry.session("band")
+            self.assertEqual(saved["phase"], "helper_exited")
+            expected = saved["archives"][str(destination)]
+            self.assertIsNotNone(expected)
+            self.assertFalse(destination.exists())
+            self.raw_log.write_bytes(b"changed")
+            with self.assertRaisesRegex(AtlasError, "differ from the original archive"):
+                self.sim.down("band")
+            self.assertFalse(destination.exists())
+            self.assertEqual(self.raw_log.read_bytes(), b"changed")
+            self.raw_log.write_bytes(b"full log")
+            recovered = self.sim.down("band")
+        self.assertEqual(recovered["logs"], expected)
+        self.assertEqual((destination / "uart0.log").read_bytes(), b"full log")
+        self.assertFalse(self.raw_log.exists())
+        finish.assert_called_once()
+
+    def test_stopped_session_can_add_tail_frame_from_verified_run(self):
+        self.sim.down("band")
+        width, height = self.client.geometry
+        frame = struct.pack("<8s6I", b"Q66FRAME", 1, 12, width, height, width * 2, 1) + b"\x00\xf8" * (width * height)
+        private_file(self.raw_log.parent, "lcd-frame.raw", frame)
+        output = self.root / "last.png"
+        with patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction, "committed": True}), \
+             patch("atlas_sim.vision.capture") as live:
+            done = self.sim.down("band", commit=True, tail_frame=output)
+        live.assert_not_called()
+        self.assertEqual(done["tail_frame"]["sequence"], 12)
+        self.assertEqual(done["tail_frame"]["source"], "lcd-frame.raw")
+        self.assertTrue(output.read_bytes().startswith(b"\x89PNG"))
+        self.assertFalse(self.raw_log.exists())
+
+    def test_stopped_session_with_missing_or_invalid_requested_frame_is_retained(self):
+        self.sim.down("band")
+        output = self.root / "last.png"
+        with patch("atlas_sim.env.Environment.call") as finish, patch.object(self.sim, "_release") as release:
+            for invalid in (False, True):
+                if invalid:
+                    private_file(self.raw_log.parent, "lcd-frame.raw", b"invalid header")
+                with self.subTest(invalid=invalid), self.assertRaises(AtlasError) as err:
+                    self.sim.down("band", commit=True, tail_frame=output)
+                self.assertEqual(err.exception.code, "tail_frame_unavailable")
+                self.assertEqual(self.sim.registry.session("band")["tail_frame_requested"], str(output))
+            finish.assert_not_called()
+            release.assert_not_called()
+        self.assertFalse(output.exists())
+        self.assertTrue(self.raw_log.exists())
 
     def test_rechecks_every_archive_after_helper_exits_before_release(self):
         first, second = self.root / "first", self.root / "second"
@@ -417,7 +543,120 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse(container.exists())
         self.assertEqual(self.sim.registry.read()["sessions"], {})
 
-    def _prepare(self, expected_skip, saved, expected_identity, *, actual=None, wrong_skip=False):
+    def test_half_prepared_descriptor_without_pending_is_cleaned_and_alias_can_retry(self):
+        def runtime(action, *args, **kwargs):
+            if action == "instance-parameters":
+                return {"start_options": {"skipOOBE": True}}
+            container = Path(args[args.index("--session-root") + 1])
+            session = container / "session"
+            make_session(session)
+            write_json(container / ".atlas-owner.json", {"libraryRoot": str(self.sim.env.library),
+                                                         "instanceID": self.instance["uuid"]})
+            raise AtlasError("prepare_failed", "preparation stopped after writing session.json")
+
+        with patch("atlas_sim.env.Environment.call", side_effect=runtime) as called:
+            for _ in range(2):
+                with self.assertRaisesRegex(AtlasError, "after writing session.json"):
+                    self.sim.up("band")
+                self.assertEqual(self.sim.registry.read()["sessions"], {})
+                self.assertEqual(list(self.root.glob("atl-*")), [])
+        self.assertEqual(called.call_count, 4)
+
+    def test_partial_recovery_checks_pending_owner_and_exclusive_leases(self):
+        container, _, identity = reserve()
+        session = container / "session"
+        make_session(session)
+        owner = {"libraryRoot": str(self.sim.env.library), "instanceID": self.instance["uuid"]}
+        self.sim.registry.claim_session({"alias": "band", "instance_id": owner["instanceID"], "phase": "preparing",
+                                         "borrowed": False, "container": str(container), "container_identity": identity,
+                                         "session": str(session), "environment": self.sim.env.pins()})
+        write_json(container / ".atlas-owner.json", owner)
+        storage = self.sim.env.library / "instances" / owner["instanceID"] / "storage"
+        storage.mkdir(mode=0o700, parents=True)
+        marker = {"revision": "r-" + "b" * 32, "phase": "preparing", "sessionWorkDisk": True}
+        pending = storage / "pending.json"
+        write_json(pending, {**marker, "sessionRoot": str(session)})
+        with patch("atlas_sim.env.Environment.call") as runtime, self.assertRaises(AtlasError) as err:
+            self.sim.up("band")
+        self.assertEqual(err.exception.code, "session_exists")
+        runtime.assert_not_called()
+        self.assertTrue(container.exists())
+        write_json(pending, {**marker, "sessionRoot": str(self.root / "another-session")})
+        with patch("atlas_sim.env.Environment.call") as runtime:
+            write_json(container / ".atlas-owner.json", {**owner, "instanceID": "foreign"})
+            with self.assertRaisesRegex(AtlasError, "Existing session"):
+                self.sim.up("band")
+            write_json(container / ".atlas-owner.json", owner)
+            (session / "m-000000000000").mkdir(mode=0o700)
+            with self.assertRaisesRegex(AtlasError, "Existing session"):
+                self.sim.up("band")
+            (session / "m-000000000000").rmdir()
+            fd = os.open(session, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                with self.assertRaisesRegex(AtlasError, "Existing session"):
+                    self.sim.up("band")
+            finally:
+                os.close(fd)
+            runtime.assert_not_called()
+        self.assertEqual(self.sim.down("band")["status"], "not_started")
+        self.assertFalse(container.exists())
+        self.assertTrue(pending.exists())
+
+    def test_virtual_identity_uses_runtime_model_limits_before_reserving_alias(self):
+        self.sim.registry.create("n67", "miwear.watch.n67cn@3.1.187@6d33afe20089")
+        valid_settings = {"start_options": {"skipOOBE": True}, "model": "miwear.watch.n67cn"}
+        for serial in ("WITH SPACE", "含非ASCII", "X" * 22):
+            with self.subTest(serial=serial), patch("atlas_sim.env.Environment.call", return_value=valid_settings) as runtime, \
+                 patch("atlas_sim.session.reserve") as reserve_session:
+                with self.assertRaises(AtlasError) as err:
+                    self.sim.up("n67", virtual_serial=serial, virtual_address="02:01:02:03:04:05")
+                self.assertEqual(err.exception.code, "invalid_boot_options")
+                reserve_session.assert_not_called()
+                self.assertEqual([call.args[0] for call in runtime.call_args_list], ["instance-parameters"])
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+
+    def test_synchronous_helper_launch_failures_settle_known_unstarted_transaction(self):
+        options = {"serial": "TEST", "address": "02:11:22:33:44:55"}
+        saved = self._prepare(True, {"skipOOBE": True, "virtualIdentity": options}, options, socket_ready=False)
+        original_open = Path.open
+        for log_failure in (True, False):
+            name = f"band-{log_failure}"
+            self.sim.registry.create(name, "profile")
+
+            def runtime(action, *args, **kwargs):
+                if action != "instance-storage-finish":
+                    return saved(action, *args, **kwargs)
+                session = Path(args[args.index("--session") + 1])
+                binding = json.loads((session / "instance-storage.json").read_text())
+                receipt = {"ok": True, "version": 1, "instanceID": binding["instanceID"],
+                           "transactionID": binding["transactionID"], "committed": False,
+                           "consistency": "previous-snapshot-preserved", "previousRevision": None, "revision": None}
+                write_json(session / "instance-storage-result.json", receipt)
+                return receipt
+
+            def fail_log(node, mode="r", *args, **kwargs):
+                if log_failure and node.name == "helper.log" and mode == "xb":
+                    raise PermissionError("log open failed")
+                return original_open(node, mode, *args, **kwargs)
+
+            with self.subTest(log_failure=log_failure), patch("atlas_sim.env.Environment.call", side_effect=runtime), \
+                 patch.object(Path, "open", fail_log), patch("atlas_sim.session.subprocess.Popen",
+                      side_effect=OSError("spawn failed")) as popen:
+                with self.assertRaisesRegex(AtlasError, "log open failed" if log_failure else "spawn failed"):
+                    self.sim.up(name)
+                item = self.sim.registry.session(name)
+                self.assertIs(item["helper_launch_failed"], True)
+                self.assertNotIn("helper_pid", item)
+                self.assertEqual(popen.call_count, 0 if log_failure else 1)
+                with self.assertRaises(AtlasError) as err:
+                    self.sim.down(name, commit=True)
+                self.assertEqual(err.exception.code, "storage_rolled_back")
+                self.assertTrue(self.sim.registry.session(name)["never_started"])
+                self.assertEqual(self.sim.down(name, discard=True)["status"], "rolled_back")
+            self.assertFalse(Path(item["container"]).exists())
+
+    def _prepare(self, expected_skip, saved, expected_identity, *, actual=None, wrong_skip=False, socket_ready=True):
         digest = "a" * 64
 
         def runtime(action, *args, **kwargs):
@@ -436,13 +675,14 @@ class PreparationTests(unittest.TestCase):
             write_json(identity, {"instanceID": instance_id, "identity": actual or expected_identity})
             binding = {"available": True, "instanceID": instance_id, "transactionID": "r-" + instance_id.replace("-", ""),
                        "profileID": "profile", "libraryRoot": str(self.sim.env.library), "sessionRoot": str(session),
-                       "virtualPeerEnabled": True, "virtualPeerStatePath": str(identity),
+                       "previousRevision": None, "virtualPeerEnabled": True, "virtualPeerStatePath": str(identity),
                        "virtualPeerStateSHA256": hashlib.sha256(identity.read_bytes()).hexdigest()}
             write_json(session / "instance-storage.json", binding)
             descriptor.update(approvalDigest=digest, skipOOBE=not expected_skip if wrong_skip else expected_skip,
                               instanceStorage=binding, profileID="profile")
             write_json(session / "session.json", descriptor)
-            (session / "control.sock").touch()
+            if socket_ready:
+                (session / "control.sock").touch()
             return {**descriptor, "identityDigest": digest, "executionApproved": True}
         return runtime
 

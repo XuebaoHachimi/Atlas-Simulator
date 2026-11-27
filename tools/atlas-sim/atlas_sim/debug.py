@@ -1,11 +1,14 @@
 """Local GDB endpoint metadata and crash evidence collection."""
+import errno
 import hashlib
 import os
 import re
 import subprocess
 import struct
+import tempfile
+from pathlib import Path
 
-from . import AtlasError, atomic_output, open_regular, path, write_json
+from . import AtlasError, atomic_output, local_json, open_regular, path, write_json
 from . import logs, vision
 
 REGISTERS = ("BFAR", "CFSR", "PC", "LR")
@@ -148,53 +151,108 @@ def _run_frame(env, client, fd):
     raise AtlasError("frame_missing", "Run directory contains no retained framebuffer")
 
 
+def _save_retained_frame(env, client, state, output, fd, *, mask):
+    frame, filename = _run_frame(env, client, fd)
+    return {"source": filename, "path": vision.save_capture(frame, output, mask=mask),
+            "session_id": client.id, "generation": state.get("generation"), **vision.metrics(frame)}
+
+
+def capture_retained_frame(env, client, state, output, *, mask=False):
+    with logs.run_directory(client, state) as (_, fd, _):
+        return _save_retained_frame(env, client, state, output, fd, mask=mask)
+
+
+def _existing_report(destination, session_id, generation):
+    try:
+        report = local_json(destination, "manifest.json", 16 << 20, private=True)
+    except (AtlasError, OSError, ValueError) as error:
+        raise AtlasError("crash_report_conflict", f"Destination is not an owned crash report: {destination}") from error
+    if (report.get("path") != str(destination) or report.get("status") != "collected"
+            or report.get("session_id") != session_id or type(report.get("generation")) is not int
+            or report["generation"] != generation):
+        raise AtlasError("crash_report_conflict", f"Existing report belongs to a different session or generation: {destination}")
+    return report
+
+
 def crash_report(env, client, state, destination, *, elf=None):
-    destination = path(destination)
+    destination = logs.destination_path(destination)
     if destination.resolve().is_relative_to(client.root.parent if client.expected_pid is not None else client.root):
         raise AtlasError("invalid_output", "Write crash evidence outside the session directory", exit_code=2)
-    destination.mkdir(parents=True, exist_ok=True)
-    report = {"status": "collected", "path": str(destination), "session_id": client.id,
-              "generation": state.get("generation"), "session_status": state}
-    if state.get("hostProcessRunning") is True:
+    generation = state.get("generation")
+    if type(generation) is not int:
+        raise AtlasError("generation_unavailable", "Crash report requires a verified session generation")
+    if os.path.lexists(destination):
+        return _existing_report(destination, client.id, generation)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".atlas-crash-", dir=destination.parent) as directory:
+        staged = Path(directory)
+        report = _collect_report(env, client, state, staged, destination, elf)
+        write_json(staged / "manifest.json", report)
         try:
-            report["frame"] = {"missing": False, **vision.capture(env, client, destination / "frame.png", mask=True)}
+            logs.publish_directory(staged, destination)
+        except OSError as error:
+            if error.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                return _existing_report(destination, client.id, generation)
+            raise
+        return report
+
+
+def _collect_report(env, client, state, staged, destination, elf):
+    report = {"status": "collected", "path": str(destination), "session_id": client.id,
+              "generation": state["generation"], "session_status": state}
+    running = state.get("hostProcessRunning") is True
+    if running:
+        try:
+            captured = vision.capture(env, client, staged / "frame.png", mask=True)
         except AtlasError as error:
             report["frame"] = {"missing": True, "reason": error.code}
+        else:
+            if captured["generation"] != state["generation"]:
+                raise AtlasError("stale_generation", "Session changed before collecting the crash report")
+            report["frame"] = {"missing": False, **captured}
     texts = {"fault": {}, "exit": {}}
     report["diagnostics"] = {}
     with logs.run_directory(client, state) as (_, fd, source):
-        if state.get("hostProcessRunning") is not True:
+        if not running:
             try:
-                frame, filename = _run_frame(env, client, fd)
-                report["frame"] = {"missing": False, "source": filename,
-                                   "path": vision.save_capture(frame, destination / "frame.png", mask=True),
-                                   **vision.metrics(frame)}
+                frame = _save_retained_frame(env, client, state, staged / "frame.png", fd, mask=True)
+                report["frame"] = {"missing": False, **frame}
             except (AtlasError, OSError) as error:
                 report["frame"] = {"missing": True, "reason": getattr(error, "code", "unsafe_frame")}
         for moment, prefix in (("fault", "fault-"), ("exit", "")):
             for suffix in ("registers.txt", "scb.txt"):
                 name = prefix + suffix
-                text, evidence = _read_diagnostic(fd, name, destination / name)
+                text, evidence = _read_diagnostic(fd, name, staged / name)
                 texts[moment][name] = text
                 report["diagnostics"][name] = {"moment": moment, **evidence}
+    if not report["frame"]["missing"]:
+        report["frame"]["path"] = str(destination / "frame.png")
     report["diagnostic_source"] = source
-    report["fault_registers"] = _registers(texts["fault"])
-    report["exit_registers"] = _registers(texts["exit"])
-    report["registers"] = {name: report["fault_registers"][name] if report["fault_registers"][name]["valid"]
-                           else report["exit_registers"][name] for name in REGISTERS}
-    archived_dir = destination / "logs"
+    fault, at_exit = _registers(texts["fault"]), _registers(texts["exit"])
+    report["fault_registers"], report["exit_registers"] = fault, at_exit
+    # BFARVALID describes the BFAR in the same SCB sample, including when
+    # the bit is clear. Fall back only when the fault sample is incomplete.
+    scb_sample = "fault" if all(fault[name]["value"] is not None for name in ("CFSR", "BFAR")) else "exit"
+    scb = fault if scb_sample == "fault" else at_exit
+    report["scb_sample"] = scb_sample
+    report["registers"] = {name: scb[name] for name in ("CFSR", "BFAR")}
+    report["registers"].update({name: fault[name] if fault[name]["valid"] else at_exit[name] for name in ("PC", "LR")})
+    archived_dir = staged / "logs"
     archived = logs.export(client, state, archived_dir)
-    report["logs"] = archived
     lua, stack = _lua_context(archived_dir, archived)
+    # The log archive moves with the package. Store its published path in
+    # both manifests before publishing the outer directory.
+    archived["path"] = str(destination / "logs")
+    write_json(archived_dir / "logs.json", archived)
+    report["logs"] = archived
     report["lua"] = lua
     addresses = [value["value"] for register, value in report["registers"].items()
                  if register in {"PC", "LR"} and value["valid"]]
     for snapshots in texts.values():
         for text in snapshots.values():
             for line in (text or "").splitlines():
-                if re.search(r"stack|backtrace", line, re.I):
+                if re.search(r"stack|backtrace|fault", line, re.I):
                     stack.extend(_STACK.findall(line))
     addresses = list(dict.fromkeys(addresses + stack))[:128]
     report["symbolization"] = _symbols(env, elf, addresses)
-    write_json(destination / "manifest.json", report)
     return report

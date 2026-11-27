@@ -110,6 +110,58 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(result["text"], "head")
                 self.assertFalse(result["complete"])
 
+    def test_status_distinguishes_explicit_null_run_root_from_old_missing_field(self):
+        broker = self.session / "native-broker"
+        broker.mkdir(mode=0o700)
+        digest = "a" * 64
+        write_json(self.session / "session.json", {**self.client.descriptor, "approvalDigest": digest})
+        self.client = Client(self.session)
+        broker_id = str(uuid.uuid4())
+        write_json(broker / "config.json", {"version": 1, "id": broker_id, "run": self.run.name, "approvalDigest": digest})
+        write_json(broker / "state.json", {"version": 1, "id": broker_id, "run": self.run.name, "state": "running"})
+        private_file(self.run, "uart0.log", b"older direct log")
+        sim = Simulator(environment(self.base))
+        sim.registry.attach({"alias": "gui", "id": self.client.id, "borrowed": True,
+                             "session": str(self.session), "phase": "attached"})
+        raw = {"generation": 4, "hostProcessRunning": True}
+        for extra, present, source, text in (({}, False, "broker_config", "older direct log"),
+                                              ({"runRoot": None}, True, "bridge_limited", "live bridge")):
+            with self.subTest(extra=extra), patch.object(sim, "client_for", return_value=self.client), \
+                 patch.object(self.client, "request", side_effect=[{**raw, **extra}, {"text": "live bridge"}]):
+                observed = sim.status("gui")
+                self.assertIs(observed["run_root_present"], present)
+                self.assertIsNone(observed["runRoot"])
+                result = logs.read(self.client, observed)
+                self.assertEqual((result["source"], result["text"]), (source, text))
+
+    def test_legacy_text_wait_polls_unchanged_and_rolling_windows(self):
+        def window(text):
+            return {"name": "uart0.log", "text": text, "truncated": True}
+
+        replies = [window("older window RE"), window("older window RE"), window("window READY later")]
+        with patch.object(self.client, "request", side_effect=replies) as request:
+            result = logs.wait_log(self.client, {"runRoot": None}, r"READY (later)", timeout=1)
+        self.assertEqual(result["groups"], ["later"])
+        self.assertFalse(result["complete"])
+        self.assertFalse(result["missing_verified"])
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(request.call_args.args[1], {"name": "uart0.log"})
+
+    def test_legacy_text_cursor_distinguishes_append_rotation_and_existing_empty(self):
+        windows = [{"text": ""}, {"text": "", "truncated": False}, {"text": "first"},
+                   {"text": "first added"}, {"text": "first added"}, {"text": "rotated"}]
+        with patch.object(self.client, "request", side_effect=windows):
+            cursor = logs.Cursor(self.client, "uart0.log", None)
+            self.assertEqual(cursor.read(), (b"", True, False))
+            self.assertTrue(cursor.missing)
+            self.assertEqual(cursor.read(), (b"", True, False))
+            self.assertFalse(cursor.missing)
+            self.assertEqual(cursor.read(), (b"first", False, False))
+            self.assertEqual(cursor.read(), (b" added", False, False))
+            self.assertEqual(cursor.read(), (b"", False, False))
+            self.assertEqual(cursor.read(), (b"rotated", True, False))
+            self.assertFalse(cursor.complete)
+
     def test_archive_atomic_publish_rejects_unrelated_directory_and_generation(self):
         private_file(self.run, "uart0.log", b"archive source")
         destination = self.base / "unrelated"
@@ -322,6 +374,83 @@ class EvidenceTests(unittest.TestCase):
         node.write_bytes(header[:12] + struct.pack("<I", 17) + header[16:] + pixels)
         invalid = debug.crash_report(environment(self.base), self.client, stopped, self.base / "invalid")
         self.assertTrue(invalid["frame"]["missing"])
+
+    def test_crash_report_preflights_identity_before_writing_any_existing_files(self):
+        destination = self.base / "report"
+        state = {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}
+        private_file(self.run, "registers.txt", b"PC=08000123")
+        private_file(self.run, "uart0.log", b"preserve evidence")
+        report = debug.crash_report(environment(self.base), self.client, state, destination)
+        before = {str(file.relative_to(destination)): file.read_bytes()
+                  for file in destination.rglob("*") if file.is_file()}
+        other = Client(self.session)
+        other.id = str(uuid.uuid4())
+        with patch("atlas_sim.debug._collect_report") as collect:
+            for client, changed in ((other, state), (self.client, {**state, "generation": state["generation"] + 1})):
+                with self.subTest(generation=changed["generation"]), self.assertRaises(AtlasError) as err:
+                    debug.crash_report(environment(self.base), client, changed, destination)
+                self.assertEqual(err.exception.code, "crash_report_conflict")
+            self.assertEqual(debug.crash_report(environment(self.base), self.client, state, destination), report)
+            collect.assert_not_called()
+        self.assertEqual({str(file.relative_to(destination)): file.read_bytes()
+                          for file in destination.rglob("*") if file.is_file()}, before)
+
+    def test_crash_report_collects_everything_before_publishing_and_cleans_failed_stage(self):
+        destination = self.base / "report"
+        state = {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}
+        private_file(self.run, "registers.txt", b"PC=08000123")
+        private_file(self.run, "uart0.log", b"log")
+        width, height = self.client.geometry
+        frame = struct.pack("<8s6I", b"Q66FRAME", 1, 2, width, height, width * 2, 1) + bytes(width * height * 2)
+        private_file(self.run, "lcd-frame.raw", frame)
+
+        def fail_late(client, status, stage):
+            self.assertFalse(destination.exists())
+            self.assertTrue((stage.parent / "registers.txt").is_file())
+            self.assertTrue((stage.parent / "frame.png").is_file())
+            raise AtlasError("archive_failure", "controlled failure late in collection")
+
+        with patch("atlas_sim.logs.export", side_effect=fail_late), self.assertRaisesRegex(AtlasError, "late in collection"):
+            debug.crash_report(environment(self.base), self.client, state, destination)
+        self.assertFalse(destination.exists())
+        self.assertEqual(list(self.base.glob(".atlas-crash-*")), [])
+        publish = logs.publish_directory
+
+        def check_atomic(source, target):
+            if target == destination:
+                self.assertFalse(destination.exists())
+                self.assertTrue((source / "manifest.json").is_file())
+                self.assertTrue((source / "frame.png").is_file())
+                self.assertTrue((source / "registers.txt").is_file())
+                self.assertTrue((source / "logs/uart0.log").is_file())
+            publish(source, target)
+
+        with patch("atlas_sim.logs.publish_directory", side_effect=check_atomic):
+            report = debug.crash_report(environment(self.base), self.client, state, destination)
+        self.assertEqual(report["frame"]["path"], str(destination / "frame.png"))
+        self.assertEqual(report["logs"], logs.verify_archive(destination / "logs", self.client.id, state["generation"], final=True))
+        self.assertEqual(list(self.base.glob(".atlas-crash-*")), [])
+
+    def test_scb_summary_uses_a_single_sample_and_preserves_raw_snapshots(self):
+        stopped = {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}
+        private_file(self.run, "scb.txt", b"CFSR=0x00008000 BFAR=0x20000022")
+        cases = (
+            (b"CFSR=0x00008200", "exit", "0x00008000", "0x20000022", True),
+            (b"BFAR=0x20000011", "exit", "0x00008000", "0x20000022", True),
+            (b"CFSR=0x00000200 BFAR=0x20000011", "fault", "0x00000200", "0x20000011", False),
+        )
+        for index, (fault, sample, cfsr, bfar, valid) in enumerate(cases):
+            (self.run / "fault-scb.txt").write_bytes(fault)
+            dest = self.base / f"pair-{index}"
+            report = debug.crash_report(environment(self.base), self.client, stopped, dest)
+            with self.subTest(sample=sample, fault=fault):
+                self.assertEqual(report["scb_sample"], sample)
+                self.assertEqual(report["registers"]["CFSR"]["value"], cfsr)
+                self.assertEqual(report["registers"]["BFAR"]["value"], bfar)
+                self.assertIs(report["registers"]["BFAR"]["valid"], valid)
+                self.assertEqual(report["registers"]["CFSR"]["source"], report["registers"]["BFAR"]["source"])
+                self.assertEqual((dest / "fault-scb.txt").read_bytes(), fault)
+                self.assertEqual(report["exit_registers"]["BFAR"]["value"], "0x20000022")
 
     def test_qemu_scb_memory_dump_uses_cortex_m_word_addresses(self):
         fields = debug._registers({"scb.txt":
