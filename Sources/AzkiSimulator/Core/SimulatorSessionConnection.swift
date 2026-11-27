@@ -20,15 +20,24 @@ nonisolated fileprivate final class SimulatorSelectedDirectory: @unchecked Senda
     deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
 }
 
+nonisolated struct SimulatorSessionDirectoryIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+
+    init(_ metadata: stat) {
+        device = metadata.st_dev
+        inode = metadata.st_ino
+    }
+}
+
 /// All file/socket I/O runs on this actor's executor, never in a drawing callback
 /// or on the main actor. Each command uses one bounded, local Unix connection.
 actor SimulatorSessionConnection {
     nonisolated let manifest: SimulatorSessionManifest
+    nonisolated let directoryIdentity: SimulatorSessionDirectoryIdentity
     private var directory: SimulatorSelectedDirectory?
     private var directoryFD: Int32
     private let rootPath: String
-    private let rootDevice: dev_t
-    private let rootInode: ino_t
     private let borrowed: Bool
     private var activeInput: SimulatorInputEvent?
     private var closed = false
@@ -48,8 +57,7 @@ actor SimulatorSessionConnection {
             directory = grant
             directoryFD = fd
             rootPath = root
-            rootDevice = metadata.st_dev
-            rootInode = metadata.st_ino
+            directoryIdentity = SimulatorSessionDirectoryIdentity(metadata)
             self.borrowed = borrowed
         } catch {
             Darwin.close(fd)
@@ -133,12 +141,12 @@ actor SimulatorSessionConnection {
         guard !borrowed else { throw SimulatorError.remote("CLI 借用视图不能安装应用") }
         let root = URL(fileURLWithPath: rootPath, isDirectory: true)
         let metadata = try StandaloneSandboxFiles.directory(root, privateOnly: true)
-        guard metadata.st_dev == rootDevice, metadata.st_ino == rootInode else {
+        guard SimulatorSessionDirectoryIdentity(metadata) == directoryIdentity else {
             throw SimulatorError.unsafeFile("会话目录已被替换")
         }
         let package = try SimulatorPackageImport.stage(source: source, sessionDirectory: root)
         let after = try StandaloneSandboxFiles.directory(root, privateOnly: true)
-        guard after.st_dev == rootDevice, after.st_ino == rootInode else {
+        guard SimulatorSessionDirectoryIdentity(after) == directoryIdentity else {
             throw SimulatorError.unsafeFile("导入期间会话目录已被替换")
         }
         return try command("guest-install", arguments: [
@@ -301,7 +309,7 @@ actor SimulatorSessionConnection {
             throw SimulatorError.unsafeFile("无法重新核验会话根目录")
         }
         guard root.st_mode & S_IFMT == S_IFDIR,
-              root.st_dev == rootDevice, root.st_ino == rootInode,
+              SimulatorSessionDirectoryIdentity(root) == directoryIdentity,
               root.st_uid == getuid(), root.st_mode & 0o022 == 0 else {
             throw SimulatorError.unsafeFile("会话根目录的类型、身份或权限已改变")
         }

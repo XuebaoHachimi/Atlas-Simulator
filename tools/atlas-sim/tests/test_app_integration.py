@@ -10,14 +10,14 @@ import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import uuid
 
 from support import fixture, make_session, simulator_at
 
 from atlas_sim import AtlasError, write_json
 from atlas_sim import cli, params
-from atlas_sim.app_store import APPLE_EPOCH, MAX_BYTES, AppStore, FILENAME, _Transaction
+from atlas_sim.app_store import APPLE_EPOCH, BINDING, MAX_BYTES, AppStore, FILENAME, _Transaction
 from atlas_sim.ownership import InstanceOccupancy
 from atlas_sim.session import Simulator, process_identity
 
@@ -38,10 +38,11 @@ class AppFixture(unittest.TestCase):
         tmp.start()
         self.addCleanup(tmp.stop)
 
-    def record(self, name="客厅 手环", **fields):
+    def record(self, name="客厅 手环", *, bind=True, **fields):
         identifier = str(uuid.uuid4())
         row = {"name": name, "model": MODEL, "selectedProfileID": PROFILE, "createdAt": 813025123.9876543, **fields}
-        with self.store.locked(create=True) as store:
+        owner = self.sim.instances if bind else self.store
+        with owner.locked(create=True) as store:
             store.apply({identifier: row})
         return identifier
 
@@ -53,11 +54,11 @@ class AppFixture(unittest.TestCase):
         parsed = cli.parser().parse_args(cli._global_options(list(args)))
         return cli.run(sim, parsed)
 
-    def real_cli(self, *args, separate_home=False):
+    def real_cli(self, *args, separate_home=False, library=None):
         environ = {**os.environ, "ATLAS_SIM_APP_INSTANCES": str(self.store.root),
                    "ATLAS_SIM_ENGINE": str(self.root / "fake-engine"),
                    "ATLAS_SIM_HOME": str(self.root / "second-registry" if separate_home else self.sim.env.home),
-                   "ATLAS_SIM_LIBRARY": str(self.sim.env.library), "ATLAS_SIM_RUNTIME": str(self.sim.env.runtime)}
+                   "ATLAS_SIM_LIBRARY": str(library or self.sim.env.library), "ATLAS_SIM_RUNTIME": str(self.sim.env.runtime)}
         result = subprocess.run([str(COMMAND), "--json", *args], env=environ, capture_output=True, text=True, timeout=5)
         return result.returncode, json.loads(result.stdout)
 
@@ -173,15 +174,15 @@ class AppStoreTests(AppFixture):
         original = app_store._exclusive_publish
         target = self.store.root / FILENAME
 
-        def published_first(root, name):
+        def published_first(root, name, filename):
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(b'{"version":1,"records":[]}')
-            original(root, name)
+            original(root, name, filename)
 
         with patch.object(app_store, "_exclusive_publish", side_effect=published_first):
             with self.assertRaises(FileExistsError):
-                self.record()
+                self.record(bind=False)
         self.assertEqual(self.store.read(), {})
         self.assertEqual(list(self.store.root.glob(".instances-*.tmp")), [])
 
@@ -232,6 +233,68 @@ with AppStore(sys.argv[2]).locked(create=True) as transaction:
 
 
 class SynchronizationTests(AppFixture):
+    def test_app_binding_is_shared_across_independent_homes_and_protects_library_a(self):
+        code, created = self.real_cli("instance", "create", "cross-home", "--profile", PROFILE)
+        self.assertEqual(code, 0, created)
+        identifier = created["uuid"]
+        library_b = self.root / "library-b"
+        occupied = InstanceOccupancy(self.sim.env.library, identifier)
+        with occupied.lock(create=True):
+            write_json(occupied.storage / "pending.json", {"sessionRoot": "/live"})
+        marker = self.store.root / BINDING
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(marker.read_bytes()), {"version": 1, "library_root": str(self.sim.env.library)})
+        before = (self.store.root / FILENAME).read_bytes()
+        for command in (("instance", "list"), ("instance", "sync"), ("instance", "create", "other", "--profile", PROFILE),
+                        ("instance", "delete", identifier)):
+            with self.subTest(command=command):
+                code, result = self.real_cli(*command, separate_home=True, library=library_b)
+                self.assertEqual((code, result["error"]["code"]), (1, "app_scope_mismatch"))
+        code, listing = self.real_cli("instance", "list", separate_home=True)
+        self.assertEqual((code, listing["instances"][0]["uuid"]), (0, identifier))
+        self.assertFalse(library_b.exists())
+        self.assertTrue((occupied.storage / "pending.json").exists())
+        self.assertEqual((self.store.root / FILENAME).read_bytes(), before)
+
+    def test_unbound_nonempty_custom_store_cannot_be_claimed_by_a_fresh_home(self):
+        identifier = self.record(bind=False)
+        original = (self.store.root / FILENAME).read_bytes()
+        for command in (("instance", "sync"), ("instance", "delete", identifier)):
+            with self.subTest(command=command):
+                code, result = self.real_cli(*command, separate_home=True, library=self.root / "unrelated")
+                self.assertEqual((code, result["error"]["code"]), (1, "app_scope_unverified"))
+        self.assertFalse((self.store.root / BINDING).exists())
+        self.assertEqual((self.store.root / FILENAME).read_bytes(), original)
+
+    def test_insecure_binding_blocks_deletion_without_changing_the_table(self):
+        identifier = self.record()
+        original = (self.store.root / FILENAME).read_bytes()
+        marker = self.store.root / BINDING
+        marker.chmod(0o644)
+        with self.assertRaises(AtlasError) as error:
+            self.invoke("instance", "delete", identifier)
+        self.assertEqual(error.exception.code, "unsafe_app_store")
+        marker.chmod(0o600)
+        saved = self.store.root / ".binding-original"
+        marker.rename(saved)
+        marker.symlink_to(saved)
+        with self.assertRaises(AtlasError) as error:
+            self.invoke("instance", "delete", identifier)
+        self.assertEqual(error.exception.code, "unsafe_app_store")
+        self.assertEqual((self.store.root / FILENAME).read_bytes(), original)
+        self.assertFalse(self.sim.env.library.exists())
+
+    def test_native_development_layout_can_adopt_an_existing_table(self):
+        dev = self.root / "native-development"
+        app = AppStore(dev / "Instances")
+        env = replace(self.sim.env, library=dev / "FirmwareLibrary")
+        sim = Simulator(env, app)
+        identifier = str(uuid.uuid4())
+        with app.locked(create=True) as tx:
+            tx.apply({identifier: {"name": "已有设备", "model": MODEL, "createdAt": 813025123.123}})
+        self.assertEqual(self.invoke_on(sim, "instance", "list")["instances"][0]["uuid"], identifier)
+        self.assertEqual(json.loads((app.root / BINDING).read_bytes())["library_root"], str(env.library))
+
     def test_list_create_and_sync_merge_both_directions(self):
         app_id = self.record()
         local = self.invoke("instance", "create", "local-band", "--profile", PROFILE, "--no-sync-app")
@@ -367,6 +430,53 @@ class SynchronizationTests(AppFixture):
             self.assertEqual(error.exception.code, code)
         self.assertIn(identifier, self.store.read())
         self.assertFalse(wrong.env.library.exists())
+
+    def test_legacy_no_sync_alias_requires_evidence_and_migrates_in_its_library(self):
+        legacy = self.invoke("instance", "create", "legacy-local", "--profile", PROFILE, "--no-sync-app")
+        identifier = legacy["uuid"]
+        with self.sim.registry.edit() as data:
+            del data["instances"]["legacy-local"]["library_root"]
+        occupied = InstanceOccupancy(self.sim.env.library, identifier)
+        with occupied.lock(create=True):
+            write_json(occupied.storage / "instance.json", {"schema": 1, "model": MODEL, "id": uuid.uuid4().hex})
+        other_env = replace(self.sim.env, library=self.root / "different-library")
+        wrong = Simulator(other_env, AppStore(self.root / "other-instances"))
+        # A leftover lock and empty instance directory are not provenance.
+        with InstanceOccupancy(other_env.library, identifier).lock(create=True):
+            pass
+        with self.assertRaises(AtlasError) as error:
+            self.invoke_on(wrong, "instance", "delete", "legacy-local")
+        self.assertEqual(error.exception.code, "instance_scope_unverified")
+        self.assertNotIn("library_root", self.sim.registry.instance("legacy-local"))
+        self.assertEqual(self.invoke("instance", "show", "legacy-local")["library_root"], str(self.sim.env.library))
+        self.assertEqual(self.sim.registry.instance("legacy-local")["library_root"], str(self.sim.env.library))
+        self.assertEqual(self.invoke("instance", "delete", identifier)["status"], "deleted")
+        self.assertFalse(occupied.root.exists())
+
+    def test_legacy_pending_delete_resumes_and_migrates_prior_disk_retirement(self):
+        identifier = self.record(name="旧删除重试")
+        with self.store.locked() as tx:
+            tx.apply({identifier: None})
+        retired = self.sim.env.library / "instances" / (".atlas-delete-" + identifier)
+        retired.mkdir(mode=0o700, parents=True)
+        (retired / "saved").write_text("partial deletion")
+        with self.sim.registry.edit() as data:
+            data["deleted_app_ids"][identifier] = {"alias": "legacy-retired", "display_name": "旧删除重试", "pending": True}
+        other = Simulator(replace(self.sim.env, library=self.root / "different-library"), AppStore(self.root / "other-app"))
+        with self.assertRaises(AtlasError) as error:
+            self.invoke_on(other, "instance", "delete", identifier)
+        self.assertEqual(error.exception.code, "instance_scope_unverified")
+        self.assertTrue(self.sim.registry.read()["deleted_app_ids"][identifier]["pending"])
+        self.assertTrue(retired.exists())
+        with patch("atlas_sim.ownership._Locked.remove", side_effect=OSError("retry disk")):
+            with self.assertRaisesRegex(OSError, "retry disk"):
+                self.invoke("instance", "delete", "旧删除重试")
+        data = self.sim.registry.read()
+        self.assertNotIn(identifier, data["deleted_app_ids"])
+        self.assertTrue(self.sim.instances.state(data)["deleted_app_ids"][identifier]["pending"])
+        self.assertEqual(self.invoke("instance", "delete", "legacy-retired")["status"], "deleted")
+        self.assertFalse(retired.exists())
+        self.assertFalse(self.sim.instances.state(self.sim.registry.read())["deleted_app_ids"][identifier]["pending"])
 
     def test_legacy_unscoped_baseline_does_not_delete_or_export_an_alias_into_an_empty_table(self):
         identity = self.sim.registry.create("legacy", PROFILE)["uuid"]
@@ -537,6 +647,72 @@ class OccupancyAndBootTests(AppFixture):
 
         with patch("atlas_sim.env.Environment.call", side_effect=runtime), self.assertRaisesRegex(AtlasError, "captured XRing"):
             self.invoke("up", identifier)
+
+    def no_virtual_peer(self, identifier, profile, *, will_start):
+        transaction = "r-" + identifier.replace("-", "")
+
+        def runtime(action, *args, **kwargs):
+            if action == "instance-parameters":
+                return {"start_options": {"skipOOBE": True}, "model": MODEL}
+            if action == "instance-storage-finish":
+                session = Path(args[args.index("--session") + 1])
+                receipt = {"ok": True, "version": 1, "instanceID": identifier, "transactionID": transaction,
+                           "committed": False, "consistency": "previous-snapshot-preserved", "previousRevision": None,
+                           "revision": None, "reason": "prepared-session-never-started"}
+                write_json(session / "instance-storage-result.json", receipt)
+                return receipt
+            self.assertEqual(action, "prepare-bundled")
+            self.assertIn("--virtual-serial", args)
+            self.assertIn("--virtual-address", args)
+            session = Path(args[args.index("--session-root") + 1]) / "session"
+            descriptor = make_session(session)
+            binding = {"available": True, "instanceID": identifier, "transactionID": transaction,
+                       "profileID": profile, "libraryRoot": str(self.sim.env.library), "sessionRoot": str(session),
+                       "previousRevision": None, "virtualPeerEnabled": False}
+            digest = "a" * 64
+            descriptor.update(approvalDigest=digest, skipOOBE=True, instanceStorage=binding, profileID=profile)
+            write_json(session / "instance-storage.json", binding)
+            write_json(session / "session.json", descriptor)
+            if will_start:
+                (session / "control.sock").touch()
+            return {**descriptor, "identityDigest": digest, "executionApproved": True}
+
+        return runtime
+
+    def test_non_xring_without_virtual_peer_starts_with_inherited_app_identity(self):
+        profile = MODEL + "@4.100.071"
+        identity = {"serial": "FROM-APP", "address": "02:11:22:33:44:55"}
+        identifier = self.record(selectedProfileID=profile, virtualIdentity=identity)
+        with (
+            patch("atlas_sim.env.Environment.call", side_effect=self.no_virtual_peer(identifier, profile, will_start=True)),
+            patch("atlas_sim.session.subprocess.Popen", return_value=MagicMock(pid=41200)),
+            patch("atlas_sim.session.reap_in_background"),
+            patch("atlas_sim.session.process_identity", return_value=None),
+            patch("atlas_sim.session._start", return_value={"generation": 17}) as start,
+            patch("atlas_sim.vision.wait_stable_frame", return_value=5),
+        ):
+            self.assertEqual(self.invoke("up", identifier)["status"], "started")
+        start.assert_called_once()
+        self.assertEqual(self.store.read()[identifier]["virtualIdentity"], identity)
+
+    def test_non_xring_without_virtual_peer_refuses_explicit_identity_and_rolls_back_preparation(self):
+        profile = MODEL + "@4.100.071"
+        identifier = self.record(selectedProfileID=profile)
+        with (
+            patch("atlas_sim.env.Environment.call",
+                  side_effect=self.no_virtual_peer(identifier, profile, will_start=False)) as runtime,
+            patch("atlas_sim.session.subprocess.Popen") as launch,
+        ):
+            with self.assertRaisesRegex(AtlasError, "does not support --virtual-serial") as error:
+                self.invoke("up", identifier, "--virtual-serial", "MANUAL", "--virtual-address", "02:11:22:33:44:55")
+        self.assertEqual(error.exception.code, "virtual_identity_unsupported")
+        self.assertNotIn("cleanup_error", error.exception.details)
+        self.assertEqual([call.args[0] for call in runtime.call_args_list],
+                         ["instance-parameters", "prepare-bundled", "instance-storage-finish"])
+        launch.assert_not_called()
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+        self.assertFalse((self.sim.env.library / "instances" / identifier / ".owner.json").exists())
+        self.assertEqual(list(self.root.glob("atl-*")), [])
 
     def test_cross_model_override_refuses_before_claim_but_same_model_version_is_allowed(self):
         app_id = self.record(selectedProfileID=None)

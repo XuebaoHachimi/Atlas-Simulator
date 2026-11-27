@@ -18,6 +18,7 @@ from . import AtlasError, DIR_FLAGS, READ_FLAGS
 DEFAULT_ROOT = Path.home() / "Library/Application Support/AtlasSimulator/Instances"
 FILENAME = "instances.json"
 LOCKNAME = ".instances.lock"
+BINDING = ".atlas-library-binding.json"
 MAX_BYTES = 128 * 1024
 MAX_RECORDS = 128
 APPLE_EPOCH = 978307200.0
@@ -186,16 +187,16 @@ def _unique_object(pairs):
     return result
 
 
-def _exclusive_publish(root, temporary):
+def _exclusive_publish(root, temporary, filename):
     if sys.platform == "darwin":
         rename = ctypes.CDLL(None, use_errno=True).renameatx_np
         rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
         rename.restype = ctypes.c_int
-        if rename(root, os.fsencode(temporary), root, os.fsencode(FILENAME), 0x4):  # RENAME_EXCL
+        if rename(root, os.fsencode(temporary), root, os.fsencode(filename), 0x4):  # RENAME_EXCL
             code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), FILENAME)
+            raise OSError(code, os.strerror(code), filename)
     else:
-        os.link(temporary, FILENAME, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
+        os.link(temporary, filename, src_dir_fd=root, dst_dir_fd=root, follow_symlinks=False)
         os.unlink(temporary, dir_fd=root)
 
 
@@ -208,7 +209,7 @@ class AppStore:
         self.root = root.parent if root.name == FILENAME else root
 
     @contextmanager
-    def locked(self, *, create=False):
+    def locked(self, *, create=False, library=None, implicit_binding=False, adopt=None):
         with ExitStack() as stack:
             try:
                 root = stack.enter_context(checked_directory(self.root, create=create))
@@ -230,7 +231,14 @@ class AppStore:
                             raise AtlasError("app_store_busy", "Timed out waiting for .instances.lock")
                         time.sleep(min(.02, remaining))
                 check_lock(root, fd, LOCKNAME)
-                transaction = _Transaction(self.root, root, fd)
+                transaction = _Transaction(self.root, root, fd, library=library, implicit_binding=implicit_binding)
+                if (library is not None and not transaction.binding_confirmed
+                        and (create or transaction.records)):
+                    can_bind = adopt(transaction.records) if adopt else not transaction.records
+                    if not can_bind:
+                        raise AtlasError("app_scope_unverified",
+                                         "Cannot verify the firmware library for this existing App instance store")
+                    transaction.bind(library)
                 transaction.check()
                 yield transaction
                 transaction.check()
@@ -243,39 +251,65 @@ class AppStore:
 
 
 class _Transaction:
-    def __init__(self, directory, root, lock):
+    def __init__(self, directory, root, lock, *, library=None, implicit_binding=False):
         self.directory, self.root, self.lock = directory, root, lock
-        self.previous = self.file_stamp()
-        self.records = self.read_existing()
+        self.scoped = library is not None
+        self.binding_stamp = self.file_stamp(BINDING) if self.scoped else None
+        self.binding_confirmed = implicit_binding or self.binding_stamp is not None
+        if self.binding_stamp is not None:
+            binding = self.read_existing(BINDING, self.binding_stamp, limit=8192)
+            if (not isinstance(binding, dict) or set(binding) != {"version", "library_root"}
+                    or type(binding["version"]) is not int or binding["version"] != 1
+                    or not isinstance(binding["library_root"], str) or not Path(binding["library_root"]).is_absolute()
+                    or str(Path(binding["library_root"])) != binding["library_root"]
+                    or ".." in Path(binding["library_root"]).parts or "\0" in binding["library_root"]):
+                raise AtlasError("app_scope_unverified", "Invalid App firmware library binding")
+            if binding["library_root"] != library:
+                raise AtlasError("app_scope_mismatch", "This App instance store is paired with a different firmware library",
+                                 library_root=binding["library_root"])
+        self.previous = self.file_stamp(FILENAME)
+        if self.previous is None:
+            self.records = {}
+        else:
+            document = self.read_existing(FILENAME, self.previous)
+            if (not isinstance(document, dict) or set(document) != {"version", "records"}
+                    or type(document["version"]) is not int or document["version"] != 1):
+                raise _invalid("Expected instance record document version 1")
+            self.records = _validate(document["records"])
 
     def check(self):
         with checked_directory(self.directory) as visible:
             if not os.path.samestat(os.fstat(self.root), os.fstat(visible)):
                 raise _unsafe("Instance store directory was replaced")
         check_lock(self.root, self.lock, LOCKNAME)
+        if self.scoped and self.file_stamp(BINDING) != self.binding_stamp:
+            raise _unsafe("App firmware library binding changed while locked")
 
-    def file_stamp(self):
-        info = _stat(self.root, FILENAME)
-        return _file(info, FILENAME) if info is not None else None
+    def file_stamp(self, filename):
+        info = _stat(self.root, filename)
+        return _file(info, filename) if info is not None else None
 
-    def read_existing(self):
-        if self.previous is None:
-            return {}
-        with os.fdopen(os.open(FILENAME, READ_FLAGS, dir_fd=self.root), "rb") as stream:
-            if stamp(os.fstat(stream.fileno())) != self.previous:
-                raise _unsafe("Instance records changed while opening")
-            content = stream.read(MAX_BYTES + 1)
-            if (len(content) != self.previous[2] or stamp(os.fstat(stream.fileno())) != self.previous
-                    or self.file_stamp() != self.previous):
-                raise _unsafe("Instance records changed while reading")
+    def read_existing(self, filename, previous, *, limit=MAX_BYTES):
+        if previous[2] > limit:
+            raise _unsafe(f"App store file exceeds its size limit: {filename}")
+        with os.fdopen(os.open(filename, READ_FLAGS, dir_fd=self.root), "rb") as stream:
+            if stamp(os.fstat(stream.fileno())) != previous:
+                raise _unsafe(f"App store file changed while opening: {filename}")
+            content = stream.read(limit + 1)
+            if (len(content) != previous[2] or stamp(os.fstat(stream.fileno())) != previous
+                    or self.file_stamp(filename) != previous):
+                raise _unsafe(f"App store file changed while reading: {filename}")
         try:
-            document = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object)
+            return json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object)
         except (ValueError, RecursionError) as error:
-            raise _invalid("Existing instance records could not be decoded") from error
-        if (not isinstance(document, dict) or set(document) != {"version", "records"}
-                or type(document["version"]) is not int or document["version"] != 1):
-            raise _invalid("Expected instance record document version 1")
-        return _validate(document["records"])
+            raise _invalid(f"App store file could not be decoded: {filename}") from error
+
+    def bind(self, library):
+        contents = (json.dumps({"version": 1, "library_root": library}) + "\n").encode()
+        if self.file_stamp(FILENAME) != self.previous:
+            raise _unsafe("Instance records changed before binding the firmware library")
+        self.binding_stamp = self.publish(BINDING, contents, None, ".atlas-library-")
+        self.binding_confirmed = True
 
     def apply(self, changes):
         """Apply field deltas by UUID; a None delta removes just that record."""
@@ -290,6 +324,8 @@ class _Transaction:
                 records[key] = {**records.get(key, {}), **fields, "id": key.upper()}
         if records == self.records:
             return
+        if self.scoped and not self.binding_confirmed:
+            raise AtlasError("app_scope_unverified", "Cannot change records without a verified App firmware library binding")
         _validate(list(records.values()))
         try:
             contents = (json.dumps({"version": 1, "records": list(records.values())}, ensure_ascii=False,
@@ -298,7 +334,11 @@ class _Transaction:
             raise _invalid("Instance fields cannot be encoded") from error
         if len(contents) > MAX_BYTES:
             raise _invalid("Instance records exceed 128 KiB")
-        name = f".instances-{uuid.uuid4()}.tmp"
+        self.previous = self.publish(FILENAME, contents, self.previous, ".instances-")
+        self.records = records
+
+    def publish(self, filename, contents, previous, prefix):
+        name = f"{prefix}{uuid.uuid4()}.tmp"
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=self.root)
         with os.fdopen(fd, "wb") as stream:
@@ -308,19 +348,18 @@ class _Transaction:
                 stream.flush()
                 os.fsync(fd)
                 self.check()
-                if self.file_stamp() != self.previous:
-                    raise _unsafe("Instance records changed before publication")
+                if self.file_stamp(filename) != previous or self.file_stamp(FILENAME) != self.previous:
+                    raise _unsafe(f"App store file changed before publication: {filename}")
                 staged = _stat(self.root, name)
                 if (staged is None or not os.path.samestat(identity, staged)
                         or _file(staged, name) != stamp(os.fstat(fd)) or staged.st_size != len(contents)):
                     raise _unsafe("Staged instance records changed before publication")
-                if self.previous is None:
-                    _exclusive_publish(self.root, name)
+                if previous is None:
+                    _exclusive_publish(self.root, name, filename)
                 else:
-                    os.replace(name, FILENAME, src_dir_fd=self.root, dst_dir_fd=self.root)
+                    os.replace(name, filename, src_dir_fd=self.root, dst_dir_fd=self.root)
                 os.fsync(self.root)
-                self.previous = self.file_stamp()
-                self.records = records
+                return self.file_stamp(filename)
             finally:
                 current = _stat(self.root, name)
                 if current is not None and os.path.samestat(identity, current):

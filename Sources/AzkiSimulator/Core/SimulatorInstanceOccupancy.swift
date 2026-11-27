@@ -22,8 +22,25 @@ nonisolated struct SimulatorInstanceOccupancy: Sendable {
         let library: String
         let session: String?
         let sessionID: String?
+        let appPID: Int32?
         let helperPID: Int32?
+        // Bundled Runtime v1 reads the host process under this key.
+        let ownerPID: Int32?
         let updatedAt: Double
+
+        init(version: Int, owner: String, instanceID: String, library: String, session: String?,
+             sessionID: String?, appPID: Int32? = nil, helperPID: Int32?, updatedAt: Double) {
+            self.version = version
+            self.owner = owner
+            self.instanceID = instanceID
+            self.library = library
+            self.session = session
+            self.sessionID = sessionID
+            self.appPID = appPID
+            self.helperPID = helperPID
+            self.ownerPID = appPID
+            self.updatedAt = updatedAt
+        }
 
         func encode(to encoder: Encoder) throws {
             var values = encoder.container(keyedBy: CodingKeys.self)
@@ -33,7 +50,9 @@ nonisolated struct SimulatorInstanceOccupancy: Sendable {
             try values.encode(library, forKey: .library)
             try values.encode(session, forKey: .session)
             try values.encode(sessionID, forKey: .sessionID)
+            try values.encodeIfPresent(appPID, forKey: .appPID)
             try values.encode(helperPID, forKey: .helperPID)
+            try values.encodeIfPresent(ownerPID, forKey: .ownerPID)
             try values.encode(updatedAt, forKey: .updatedAt)
         }
     }
@@ -42,7 +61,7 @@ nonisolated struct SimulatorInstanceOccupancy: Sendable {
         try withLock(requireIdleDirectory: true) {
             try checkVacant(recoveringAppStorage: recoveringAppStorage)
             let owner = Owner(version: 1, owner: "app", instanceID: identifier, library: library.path,
-                              session: session?.path, sessionID: nil, helperPID: getpid(),
+                              session: session?.path, sessionID: nil, appPID: getpid(), helperPID: nil,
                               updatedAt: Date().timeIntervalSince1970)
             try publish(owner)
             return owner
@@ -59,16 +78,43 @@ nonisolated struct SimulatorInstanceOccupancy: Sendable {
             }
             let replacement = Owner(version: owner.version, owner: owner.owner, instanceID: identifier,
                                     library: library.path, session: owner.session, sessionID: sessionID.uuidString.lowercased(),
-                                    helperPID: helperPID ?? owner.helperPID, updatedAt: Date().timeIntervalSince1970)
+                                    appPID: owner.appPID ?? owner.ownerPID, helperPID: helperPID ?? owner.helperPID,
+                                    updatedAt: Date().timeIntervalSince1970)
             try publish(replacement)
             return replacement
         }
     }
 
+    /// The Runtime admits its parent App's explicit reset under a session-less
+    /// claim. Other maintenance still sees the live App process as owner.
+    func reserveReset(_ owner: Owner) throws -> Owner {
+        let appPID = owner.appPID ?? owner.ownerPID
+        guard owner.owner == "app", appPID == getpid(), !Self.isLiveProcess(owner.helperPID) else {
+            throw SimulatorError.invalidSession("实例仍被占用，无法重置")
+        }
+        let reservation = Owner(version: owner.version, owner: owner.owner, instanceID: identifier,
+                                library: library.path, session: nil, sessionID: nil, appPID: appPID,
+                                helperPID: nil, updatedAt: Date().timeIntervalSince1970)
+        try replaceOwner(owner, with: reservation)
+        return reservation
+    }
+
+    func restoreReservation(_ owner: Owner, replacing reservation: Owner) throws {
+        try replaceOwner(reservation, with: owner)
+    }
+
+    private func replaceOwner(_ owner: Owner, with replacement: Owner) throws {
+        try withLock {
+            guard try readOwner() == owner else { throw SimulatorError.invalidSession("实例占用标记已变化") }
+            try publish(replacement)
+        }
+    }
+
     func release(_ owner: Owner) throws {
         try withLock {
-            guard let current = try readOwner(), current == owner else { return }
             guard try !exists(pending) else { throw SimulatorError.invalidSession(Self.pendingMessage) }
+            guard let current = try readOwner() else { return }
+            guard current == owner else { throw SimulatorError.invalidSession("实例占用标记已变化") }
             guard unlink(marker.path) == 0 || errno == ENOENT else {
                 throw SimulatorError.transport("无法清理实例占用标记（errno \(errno)）")
             }
@@ -171,6 +217,8 @@ nonisolated struct SimulatorInstanceOccupancy: Sendable {
         let owner = try JSONDecoder().decode(Owner.self, from: data)
         guard owner.version == 1, ["app", "cli"].contains(owner.owner), owner.instanceID == identifier,
               owner.library == library.path, owner.updatedAt.isFinite, owner.updatedAt > 0,
+              owner.appPID.map({ $0 > 1 }) ?? true, owner.ownerPID.map({ $0 > 1 }) ?? true,
+              owner.appPID == nil || owner.ownerPID == nil || owner.appPID == owner.ownerPID,
               owner.helperPID.map({ $0 > 1 }) ?? true,
               owner.sessionID.map({ UUID(uuidString: $0) != nil }) ?? true else {
             throw SimulatorError.unsafeFile("实例占用标记无效")
@@ -195,15 +243,18 @@ nonisolated struct SimulatorInstanceOccupancy: Sendable {
     }
 
     private func isLive(_ owner: Owner) -> Bool {
-        if let pid = owner.helperPID, pid > 0 {
-            var info = proc_bsdinfo()
-            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-               info.pbi_uid == geteuid(), info.pbi_status != SZOMB { return true }
-        }
+        if Self.isLiveProcess(owner.appPID ?? owner.ownerPID) || Self.isLiveProcess(owner.helperPID) { return true }
         if let session = owner.session, Self.hasLiveControlSocket(session) { return true }
         // A CLI may publish its claim before it has a helper PID or socket.
-        return owner.helperPID == nil && Date().timeIntervalSince1970 - owner.updatedAt < 120
+        return owner.owner == "cli" && owner.helperPID == nil && Date().timeIntervalSince1970 - owner.updatedAt < 120
+    }
+
+    private static func isLiveProcess(_ pid: Int32?) -> Bool {
+        guard let pid else { return false }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size
+            && info.pbi_uid == geteuid() && info.pbi_status != SZOMB
     }
 
     private static func hasLiveControlSocket(_ session: String) -> Bool {

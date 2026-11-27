@@ -19,6 +19,8 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 
 使用非默认固件库时，同时设置 `ATLAS_SIM_APP_INSTANCES` 才能同步。只设置 `ATLAS_SIM_LIBRARY` 时，实例创建只写 CLI。同步基线、解绑记录和删除记录按 App 实例清单与固件库路径配对保存。
 
+自定义 App 清单的目录用 `.atlas-library-binding.json` 保存共享配对，切换 `ATLAS_SIM_HOME` 也会沿用。已有非空清单缺少配对文件时，CLI 会根据原生的同级 `Instances` 与 `FirmwareLibrary` 布局，或旧同步记录及实际存储证据确认归属。归属无法确认时，清单和旧删除记录均会保留。
+
 入口优先选择 Engine 的 `python/bin/python3.12`，否则使用 PATH 中的 Python 3.10+。MP4 需要提供 `libx264` 的 `ffmpeg`。崩溃地址符号化可用 `arm-none-eabi-addr2line` 或 `llvm-addr2line`。
 
 ## 会话与数据
@@ -35,7 +37,7 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 
 - `instance list` 合并 CLI 和 App 的记录。 `instance create` 默认同步到 App。 `--no-sync-app` 只写 CLI，之后可用 `instance sync` 显式双向同步。App 原名会保留，CLI 别名使用 ASCII。
 - `instance delete TARGET` 删除闲置实例及其实例数据。 `--keep-app` 只解绑 CLI 别名并保留 App 记录及磁盘数据，后续同步会保留解绑状态。遇到 `instance_busy` 时先在原启动方完成停机结算。
-- 对已存在的实例，`up NAME --profile PROFILE` 可切换同一硬件型号的固件版本。未知别名配合 `--profile` 可启动临时实例。App 实例尚未选择固件时，需要传入 `--profile`。ESP32 实例在 App 内启动。XRing O62M 会忽略继承的虚拟蓝牙身份，并拒绝显式传入虚拟身份参数。
+- 对已存在的实例，`up NAME --profile PROFILE` 可切换同一硬件型号的固件版本。未知别名配合 `--profile` 可启动临时实例。App 实例尚未选择固件时，需要传入 `--profile`。ESP32 实例在 App 内启动。固件不支持虚拟蓝牙对端时，会忽略继承的虚拟身份，并拒绝命令行显式指定的虚拟身份。
 - 启动参数按显式 CLI 参数、外部参数设置、App 记录、Runtime 默认值的顺序生效。可用 `--skip-oobe` / `--no-skip-oobe` 及成对的 `--virtual-serial` / `--virtual-address` 覆盖，覆盖值会随本次冷重启继承。
 - `up` 等待 Runtime 控制端点和首个有效帧。 `--gdb-wait` 暂停 CPU，只等控制端点。用 `wait-frame` 验证非黑画面，用业务回执验证设备行为。
 - `down --commit` 等进程组确认回收，检查原事务的 `transactionID` 和 `committed: true`，再归档日志、退出 helper、释放容器。提交和归档意图在发送 `stop` 前落盘。中断后可直接用 `down NAME` 接续，容器释放前会重新验证所有登记的最终归档。

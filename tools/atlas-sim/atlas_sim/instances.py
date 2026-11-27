@@ -1,12 +1,15 @@
 """Reconcile App UUIDs and CLI aliases under App-store then registry locks."""
 from contextlib import contextmanager
 import json
+import os
+import os
 from pathlib import Path
 import time
 import uuid
 
-from . import AtlasError, write_json
-from .app_store import APPLE_EPOCH, FILENAME, MODEL, PROFILE, same_directory, uuid_key
+from . import AtlasError, local_json, write_json
+from .app_store import APPLE_EPOCH, FILENAME, MODEL, PROFILE, checked_directory, same_directory, uuid_key
+from .client import is_uuid
 from .registry import Registry, alias
 
 
@@ -59,9 +62,10 @@ def matches_target(target, *values):
 
 
 class Instances:
-    def __init__(self, store, registry, library, *, guard_removals):
+    def __init__(self, store, registry, library, *, guard_removals, implicit_binding=False):
         self.store, self.registry = store, registry
         self.guard_removals = guard_removals
+        self.implicit_binding = implicit_binding
         self.library = str(library.resolve())
         self.app_file = str(store.root.resolve() / FILENAME) if store else None
         self.scope = json.dumps([self.app_file, self.library], ensure_ascii=False, separators=(",", ":"))
@@ -74,8 +78,27 @@ class Instances:
                                  "Pair this firmware library with ATLAS_SIM_APP_INSTANCES before syncing")
             yield None
         else:
-            with self.store.locked(create=create) as app:
+            with self.store.locked(create=create, library=self.library, implicit_binding=self.implicit_binding,
+                                   adopt=self._adopt_app_binding) as app:
                 yield app
+
+    def _adopt_app_binding(self, records):
+        # Development App bundles derive both locations from the same data root.
+        root = self.store.root
+        if root.name == "Instances":
+            sibling = root.parent / "FirmwareLibrary"
+            if str(sibling) == self.library:
+                return True
+            if os.path.lexists(sibling):
+                return False
+        if not records:
+            return True
+        # An old registry's pairing alone was never shared. Require evidence
+        # that one of its previously synced instances actually used this library.
+        data = self.registry.read()
+        scope = self.state(data)
+        return any(self._runtime_instance(identifier, data) for identifier in records
+                   if identifier in scope["synced_app_ids"])
 
     def require_library(self, library):
         if not same_directory(library, Path(self.library)):
@@ -94,10 +117,47 @@ class Instances:
                  "synced_app_ids": [], "detached_app_ids": [], "deleted_app_ids": {}}
         return scopes.setdefault(self.scope, empty) if write else scopes.get(self.scope, empty)
 
-    def in_scope(self, row, records):
+    def _runtime_instance(self, identifier, data, *, retiring=False):
+        if not is_uuid(identifier):
+            return False
+        paths = {item.get("environment", {}).get("library") for item in data["sessions"].values()
+                 if item.get("instance_id") == identifier and not item.get("borrowed")}
+        paths.discard(None)
+        if paths:
+            return paths == {self.library}
+        root = Path(self.library) / "instances"
+        if retiring:
+            try:
+                with checked_directory(root / (".atlas-delete-" + identifier)):
+                    return True
+            except (AtlasError, OSError):
+                pass
+        try:
+            metadata = local_json(root / identifier / "storage", "instance.json", private=True)
+        except (AtlasError, OSError, ValueError):
+            return False
+        model, storage_id = metadata.get("model"), metadata.get("id")
+        return (type(metadata.get("schema")) is int and metadata["schema"] == 1
+                and isinstance(model, str) and MODEL.fullmatch(model) is not None
+                and isinstance(storage_id, str) and len(storage_id) == 32
+                and all(char in "0123456789abcdef" for char in storage_id))
+
+    def legacy_library(self, row, records, data, *, retiring=False):
+        if row.get("library_root") is not None:
+            return row["library_root"] == self.library
+        identifier = row["uuid"]
+        known = {item["library_root"] for item in data["instances"].values()
+                 if item["uuid"] == identifier and item.get("library_root")}
+        known.update(scope["library_root"] for scope in data["app_scopes"].values()
+                     if identifier in scope["synced_app_ids"] or identifier in scope["deleted_app_ids"])
+        if known:
+            return known == {self.library}
+        return identifier in records or self._runtime_instance(identifier, data, retiring=retiring)
+
+    def in_scope(self, row, records, data):
         if "app_scope" in row:
             return row["app_scope"] == self.scope
-        if row.get("library_root", self.library) != self.library:
+        if not self.legacy_library(row, records, data):
             return False
         # Legacy synchronized rows have no recorded origin. Rebind them only
         # when the chosen App table actually contains that UUID.
@@ -109,7 +169,7 @@ class Instances:
         mapped = {}
         for row in data["instances"].values():
             key = row["uuid"]
-            if key in deleted or not self.in_scope(row, records):
+            if key in deleted or not self.in_scope(row, records, data):
                 continue
             record = records.get(key)
             if record is None and key in scope["synced_app_ids"] and not include_missing:
@@ -130,8 +190,16 @@ class Instances:
             return self.view(self.registry.read(), app.records if app else {})
 
     def resolve(self, target):
-        with self.locked() as app:
-            return self.resolve_locked(self.registry.read(), app.records if app else {}, target)
+        with self.locked() as app, self.registry.lock():
+            data = self.registry._read()
+            result = self.resolve_locked(data, app.records if app else {}, target)
+            if result["source"] != "app":
+                row = data["instances"][result["alias"]]
+                if "library_root" not in row:
+                    row["library_root"] = self.library
+                    write_json(self.registry.file, data)
+                    result["library_root"] = self.library
+            return result
 
     def resolve_locked(self, data, records, target, *, include_missing=False):
         rows = [item for item in self.view(data, records, include_missing=include_missing)
@@ -159,7 +227,7 @@ class Instances:
             data = self.registry._read()
             scope = self.state(data, write=True)
             row = data["instances"].get(name)
-            if (not row or not self.in_scope(row, app.records)
+            if (not row or not self.in_scope(row, app.records, data)
                     or row.get("app_sync") != "pending" or row["profile"] != profile):
                 row = _new(name, profile, sync=True)
                 self.registry._check(self.registry._matches(data, self.registry._tokens(name, row)))
@@ -194,7 +262,7 @@ class Instances:
             changes = dict.fromkeys(removals)
             for name, row in list(data["instances"].items()):
                 key = row["uuid"]
-                if not self.in_scope(row, app.records):
+                if not self.in_scope(row, app.records, data):
                     continue
                 if key in detached | deleted or (key in synced and key not in app.records):
                     del data["instances"][name]
@@ -207,7 +275,7 @@ class Instances:
                     app.apply(changes)
             elif changes:
                 app.apply(changes)
-            mapped = {row["uuid"]: row for row in data["instances"].values() if self.in_scope(row, app.records)}
+            mapped = {row["uuid"]: row for row in data["instances"].values() if self.in_scope(row, app.records, data)}
             foreign = {row["uuid"] for row in data["instances"].values()} - mapped.keys()
             scope["synced_app_ids"] = []
             for key, record in app.records.items():

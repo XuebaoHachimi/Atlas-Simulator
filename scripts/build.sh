@@ -12,25 +12,36 @@ version="$(tr -d '\n\r' < "$root/VERSION")"
 number="$(tr -d '\n\r' < "$root/BUILD_NUMBER")"
 name="Atlas-Simulator-$version-build$number-$configuration"
 azki_temporary_work
-# Everything is produced inside the disposable work directory first; dist is
-# only touched at the final commit below, so a failed build never disturbs
-# the previously shipped artifacts.
-stage="$azki_work/stage"
-mkdir -p "$stage"
+# Prepare the source archives before asking build-app.sh to publish the app.
 python3 -B - "$root" "$azki_work" <<'PY'
 import pathlib, runpy, sys
 root, work = map(pathlib.Path, sys.argv[1:])
 module = runpy.run_path(str(root / 'scripts/build-engine.py'))
 module['build_engine'](work / 'engine-build', work / 'Engine', work / 'engine-sources.tar.gz')
 PY
-AZKI_BUILD_CONFIGURATION="$configuration" "$root/scripts/build-app.sh" "$azki_work/Engine" "$stage"
 COPYFILE_DISABLE=1 /usr/bin/tar -czf "$azki_work/source.tar.gz" -C "$root" \
   --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
   Package.swift VERSION BUILD_NUMBER LICENSE README.md README.en.md docs Assets Sources engine scripts .github .gitignore
-mv -- "$azki_work/engine-sources.tar.gz" "$stage/$name-engine-sources.tar.gz"
-mv -- "$azki_work/source.tar.gz" "$stage/$name-source.tar.gz"
-# Publish only after the app and source archives have been built.
-find "$output" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-azki_publish_app "$stage/Atlas Simulator.app" "$output/Atlas Simulator.app"
-for item in "$stage"/*.tar.gz; do mv -- "$item" "$output/"; done
+# Stage both archives on the target volume before publishing the app, so that
+# publishing the archives afterward needs only same-volume renames.
+source_stage=
+trap 'if [ -n "$source_stage" ]; then rm -rf -- "$source_stage"; fi; azki_cleanup_work' EXIT
+stage_parent="$(dirname -- "$output")"
+if [ ! -w "$stage_parent" ] || [ "$(/usr/bin/stat -f '%d' "$stage_parent")" != "$(/usr/bin/stat -f '%d' "$output")" ]; then
+  stage_parent="$output"
+fi
+source_stage="$(mktemp -d "$stage_parent/.atlas-sources.XXXXXXXX")"
+mv -- "$azki_work/engine-sources.tar.gz" "$source_stage/$name-engine-sources.tar.gz"
+mv -- "$azki_work/source.tar.gz" "$source_stage/$name-source.tar.gz"
+for item in "$source_stage"/*.tar.gz; do
+  target="$output/${item##*/}"
+  if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+    echo "Source archive output must be a regular file: $target" >&2
+    exit 1
+  fi
+done
+# Use build-app.sh's normal publication entry point for the final app. Its
+# verified swap preserves the previous app if copying or signature checks fail.
+AZKI_BUILD_CONFIGURATION="$configuration" "$root/scripts/build-app.sh" "$azki_work/Engine"
+for item in "$source_stage"/*.tar.gz; do mv -f -- "$item" "$output/"; done
 printf '\nApp: %s\n' "$output/Atlas Simulator.app"

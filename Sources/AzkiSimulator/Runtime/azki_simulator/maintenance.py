@@ -389,15 +389,19 @@ def instance_owner_active(instance, *, session_only=None, preparing_session=None
             raise ValueError("Missing CLI session")
         if owner.get("sessionID") is not None:
             _uuid(owner["sessionID"])
+        # The App can still own pending storage after its helper and socket exit.
         processes = []
-        for role in ("owner", "helper"):
-            pid, token = owner.get(role + "PID"), owner.get(role + "Identity")
+        for pid_key, identity_key in (("appPID", "appIdentity"), ("ownerPID", "ownerIdentity"),
+                                      ("helperPID", "helperIdentity"), ("pid", "pidIdentity")):
+            pid, token = owner.get(pid_key), owner.get(identity_key)
             if pid is None and token is None:
                 continue
             if (type(pid) is not int or not 2 <= pid <= 2**31 - 1
                     or (token is not None and (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token)))):
                 raise ValueError("Invalid owner process identity")
             processes.append((pid, token))
+        identified = {pid for pid, token in processes if token is not None}
+        processes = [(pid, token) for pid, token in processes if token is not None or pid not in identified]
         updated = owner.get("updatedAt")
         if updated is not None and (type(updated) not in (int, float) or not 0 < updated < float("inf")):
             raise ValueError("Invalid owner timestamp")

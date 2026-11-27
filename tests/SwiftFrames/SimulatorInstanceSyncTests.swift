@@ -267,24 +267,24 @@ final class SimulatorInstanceSyncTests: XCTestCase {
         XCTAssertEqual(Set(endpoint.commands), ["status"])
     }
 
-    func testScannerDeduplicatesSessionIDsAndRejectsAmbiguousAttachment() async throws {
+    func testScannerRejectsSameSessionIDInTwoActiveDirectories() async throws {
         let root = try root(), instance = UUID()
         let first = try CLITestEndpoint(instanceID: instance, library: root, profile: profile)
         defer { first.close() }
-        let duplicate = try CLITestEndpoint(instanceID: instance, library: root, profile: profile,
-                                            sessionID: first.sessionID)
-        defer { duplicate.close() }
         let scanner = ExternalSessionScanner(libraryRoot: root)
         let initial = await scanner.scan(instanceIDs: [instance])
-        guard case .unique(let candidate)? = initial[instance] else { return XCTFail("相同会话 ID 应去重") }
+        guard case .unique(let candidate)? = initial[instance] else { return XCTFail("应发现第一个 CLI 会话") }
         XCTAssertEqual(candidate.sessionID, first.sessionID)
 
-        let second = try CLITestEndpoint(instanceID: instance, library: root, profile: updatedProfile)
+        let second = try CLITestEndpoint(instanceID: instance, library: root, profile: profile,
+                                        sessionID: first.sessionID)
         defer { second.close() }
         let result = await scanner.scan(instanceIDs: [instance])
-        guard case .ambiguous(let candidates)? = result[instance] else { return XCTFail("应显示多个 CLI 会话") }
+        guard case .ambiguous(let candidates)? = result[instance] else { return XCTFail("相同会话 ID 的不同活跃目录应标为歧义") }
         XCTAssertEqual(candidates.count, 2)
-        XCTAssertEqual(Set(candidates.map(\.sessionID)), [first.sessionID, second.sessionID])
+        XCTAssertEqual(Set(candidates.map(\.sessionID)), [first.sessionID])
+        XCTAssertEqual(Set(candidates.map(\.directory)), [first.directory, second.directory])
+        XCTAssertNotEqual(candidates.first?.directoryIdentity, candidates.last?.directoryIdentity)
         do {
             let attached = try await scanner.connect(at: candidate.directory, expectedSessionID: candidate.sessionID,
                                                      expectedInstanceID: instance)
@@ -400,7 +400,9 @@ final class SimulatorInstanceSyncTests: XCTestCase {
         let session = URL(fileURLWithPath: "/private/tmp/azki-b-test/session", isDirectory: true)
         let owner = try occupancy.reserve(session: session)
         XCTAssertEqual(owner.owner, "app")
-        XCTAssertEqual(owner.helperPID, getpid())
+        XCTAssertEqual(owner.appPID, getpid())
+        XCTAssertEqual(owner.ownerPID, getpid())
+        XCTAssertNil(owner.helperPID)
         XCTAssertThrowsError(try occupancy.checkAvailable())
         let pending = path.appendingPathComponent("storage/pending.json")
         _ = try StandaloneSandboxFiles.writeExclusive(
@@ -408,10 +410,89 @@ final class SimulatorInstanceSyncTests: XCTestCase {
         let id = UUID()
         let running = try occupancy.refresh(owner, sessionID: id, helperPID: getpid())
         XCTAssertEqual(running.sessionID, id.uuidString.lowercased())
+        XCTAssertEqual(running.appPID, owner.appPID)
+        XCTAssertEqual(running.helperPID, getpid())
         XCTAssertThrowsError(try occupancy.release(running))
         try FileManager.default.removeItem(at: pending)
         try occupancy.release(running)
         XCTAssertFalse(FileManager.default.fileExists(atPath: path.appendingPathComponent(".owner.json").path))
+    }
+
+    @MainActor func testActiveResetKeepsStorageBindingAndReportsOccupancy() async throws {
+        let root = try root()
+        let instance = UUID()
+        let occupancy = SimulatorInstanceOccupancy(library: root, instanceID: instance)
+        let session = URL(fileURLWithPath: "/private/tmp/azki-b-active-reset/session", isDirectory: true)
+        let owner = try occupancy.reserve(session: session)
+        let service = ResetTestService(active: true)
+        let model = StandaloneRuntimeModel(firmwareService: BundledFirmwareService(run: { try await service.run($0) }),
+            instanceID: instance, ownedStorageSession: session, firmwareRoot: root, ownedInstanceReservation: owner)
+
+        let reset = await model.resetInstance()
+        XCTAssertFalse(reset)
+        XCTAssertTrue(model.errorMessage?.contains("实例仍被占用") == true)
+        XCTAssertFalse(model.statusMessage.contains("实例已重置"))
+        XCTAssertTrue(model.hasInstanceReservation)
+        let marker = root.appendingPathComponent("instances/\(instance.uuidString.lowercased())/.owner.json")
+        let restored = try JSONDecoder().decode(SimulatorInstanceOccupancy.Owner.self, from: Data(contentsOf: marker))
+        XCTAssertEqual(restored, owner)
+
+        let stopped = await model.stop()
+        XCTAssertTrue(stopped)
+        let calls = await service.finishArguments
+        let expected = ["instance-storage-finish", "--session", session.path, "--instance-id", instance.uuidString.lowercased()]
+        XCTAssertEqual(calls, [expected, expected])
+        XCTAssertFalse(model.hasInstanceReservation)
+    }
+
+    @MainActor func testResetReportsFailureUntilOwnershipReleaseIsConfirmed() async throws {
+        let root = try root()
+        let instance = UUID()
+        let occupancy = SimulatorInstanceOccupancy(library: root, instanceID: instance)
+        let session = URL(fileURLWithPath: "/private/tmp/azki-b-release-reset/session", isDirectory: true)
+        let owner = try occupancy.reserve(session: session)
+        let pending = root.appendingPathComponent("instances/\(instance.uuidString.lowercased())/storage/pending.json")
+        _ = try StandaloneSandboxFiles.writeExclusive(
+            JSONSerialization.data(withJSONObject: ["sessionRoot": session.path]), to: pending)
+        let service = ResetTestService(active: false)
+        let model = StandaloneRuntimeModel(firmwareService: BundledFirmwareService(run: { try await service.run($0) }),
+            instanceID: instance, ownedStorageSession: session, firmwareRoot: root, ownedInstanceReservation: owner)
+
+        let reset = await model.resetInstance()
+        XCTAssertFalse(reset)
+        XCTAssertTrue(model.errorMessage?.contains("pending.json") == true)
+        XCTAssertFalse(model.statusMessage.contains("实例已重置"))
+        XCTAssertTrue(model.hasInstanceReservation)
+
+        try FileManager.default.removeItem(at: pending)
+        let retried = await model.resetInstance()
+        XCTAssertTrue(retried)
+        XCTAssertTrue(model.statusMessage.contains("实例已重置"))
+        XCTAssertFalse(model.hasInstanceReservation)
+        let calls = await service.finishArguments
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.first, calls.last)
+    }
+}
+
+private actor ResetTestService {
+    let active: Bool
+    private(set) var finishArguments: [[String]] = []
+
+    init(active: Bool) { self.active = active }
+
+    func run(_ arguments: [String]) throws -> Data {
+        switch arguments.first {
+        case "instance-storage-finish":
+            finishArguments.append(arguments)
+            // The first response is missing the commit outcome and cannot
+            // authorize dropping the binding before an explicit reset.
+            return Data((finishArguments.count == 1 ? #"{"ok":true}"# : #"{"ok":true,"committed":true}"#).utf8)
+        case "instance-reset":
+            return try JSONSerialization.data(withJSONObject: ["ok": true, "active": active])
+        default:
+            throw SimulatorError.transport("unexpected command")
+        }
     }
 }
 

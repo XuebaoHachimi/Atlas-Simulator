@@ -20,9 +20,10 @@ def alias(value):
 
 
 class Registry:
-    def __init__(self, home):
+    def __init__(self, home, *, library=None):
         self.home = home
         self.file = home / "registry.json"
+        self.library = library
 
     @contextmanager
     def lock(self, name="registry"):
@@ -137,6 +138,8 @@ class Registry:
     def create(self, name, profile):
         name = alias(name)
         instance = {"alias": name, "uuid": str(uuid.uuid4()), "profile": profile}
+        if self.library is not None:
+            instance["library_root"] = str(self.library.resolve())
         with self.edit() as data:
             self._check(self._matches(data, self._tokens(name, instance)))
             data["instances"][name] = instance

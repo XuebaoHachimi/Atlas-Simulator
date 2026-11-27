@@ -241,15 +241,15 @@ def _reject_borrowed(item):
 class Simulator:
     def __init__(self, env=None, app_store=None):
         self.env = env or Environment.discover()
-        self.registry = Registry(self.env.home)
+        self.registry = Registry(self.env.home, library=self.env.library)
         explicit = os.environ.get("ATLAS_SIM_APP_INSTANCES")
         default_library = same_directory(self.env.library, runtime_environment.DEFAULT_LIBRARY)
         self.app_store = app_store or (AppStore(explicit) if explicit or default_library else None)
-        if (self.app_store is not None and not default_library
-                and same_directory(self.app_store.root, app_storage.DEFAULT_ROOT)):
+        default_store = self.app_store is not None and same_directory(self.app_store.root, app_storage.DEFAULT_ROOT)
+        if default_store and not default_library:
             raise AtlasError("app_scope_mismatch", "The default App instance store belongs to the default firmware library")
         self.instances = Instances(self.app_store, self.registry, self.env.library,
-                                   guard_removals=self._guard_sync_removals)
+                                   guard_removals=self._guard_sync_removals, implicit_binding=default_store)
 
     def firmware(self, action="list", source=None, model=None):
         if action == "list":
@@ -491,15 +491,37 @@ class Simulator:
             else:
                 _reject_borrowed(selected)
             tombstones = scope["deleted_app_ids"]
+            legacy_pending = False
             try:
                 instance = self.instances.resolve_locked(data, records, target, include_missing=True)
             except AtlasError as error:
-                pending = [row for key, row in tombstones.items() if row["pending"]
-                           and matches_target(target, key, row["alias"], row["display_name"])]
-                if error.code != "instance_not_found" or keep_app or len(pending) != 1:
+                if error.code != "instance_not_found" or keep_app:
+                    raise
+                history = {**data["deleted_app_ids"], **tombstones}
+                pending = [{**row, "uuid": key} for key, row in history.items() if row.get("pending")
+                           and matches_target(target, key, row.get("alias"), row.get("display_name"))]
+                if len(pending) > 1:
+                    raise AtlasError("ambiguous_identity", "Multiple unfinished deletions match. Select the instance UUID",
+                                     candidates=pending)
+                if not pending:
+                    if any(matches_target(target, row["uuid"], row["alias"], row.get("display_name"))
+                           and "library_root" not in row and "app_scope" not in row
+                           for row in data["instances"].values()):
+                        raise AtlasError("instance_scope_unverified",
+                                         "Cannot verify which firmware library owns this legacy instance")
                     raise
                 instance = pending[0]
+                instance["alias"] = instance.get("alias") or instance["uuid"]
+                instance["display_name"] = instance.get("display_name") or instance["alias"]
+                legacy_pending = instance["uuid"] not in tombstones
+                if legacy_pending and not self.instances.legacy_library(instance, records, data, retiring=True):
+                    raise AtlasError("instance_scope_unverified",
+                                     "Cannot verify which firmware library owns this unfinished deletion")
             identifier = instance["uuid"]
+            aliases = [name for name, row in data["instances"].items() if row["uuid"] == identifier
+                       and (self.instances.in_scope(row, records, data)
+                            or (legacy_pending and "app_scope" not in row
+                                and row.get("library_root") in (None, self.instances.library)))]
             for item in [*data["sessions"].values(), *active_gui]:
                 if item.get("instance_id") == identifier:
                     _reject_borrowed(item)
@@ -508,6 +530,8 @@ class Simulator:
             with occupancy.lease(create=not keep_app), occupancy.lock() as held:
                 if held:
                     held.require_idle(process_identity)
+                if app:
+                    app.check()
                 if keep_app:
                     if identifier not in scope["detached_app_ids"]:
                         scope["detached_app_ids"].append(identifier)
@@ -516,13 +540,15 @@ class Simulator:
                     # disk cleanup fails after we have checked occupancy.
                     tombstones[identifier] = {"uuid": identifier, "alias": instance["alias"],
                                               "display_name": instance["display_name"], "pending": True}
+                    if legacy_pending:
+                        del data["deleted_app_ids"][identifier]
                     write_json(self.registry.file, data)
                     if app and identifier in records:
                         app.apply({identifier: None})
                     held.remove()
                     tombstones[identifier]["pending"] = False
-                data["instances"] = {name: row for name, row in data["instances"].items()
-                                     if row["uuid"] != identifier or not self.instances.in_scope(row, records)}
+                for name in aliases:
+                    del data["instances"][name]
                 scope["synced_app_ids"] = [key for key in scope["synced_app_ids"] if key != identifier]
                 write_json(self.registry.file, data)
         return {"status": "unlinked" if keep_app else "deleted", "instance_id": identifier, "keep_app": keep_app}
@@ -614,6 +640,7 @@ class Simulator:
 
     def _launch(self, name, instance, profile, deadline, gdb, gdb_port, gdb_wait, env, occupancy,
                 skip_oobe, virtual_serial, virtual_address, *, profile_override=None):
+        explicit_identity = virtual_serial is not None or virtual_address is not None
         options = _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, virtual_address)
         root, nonce, identity = reserve()
         session = root / "session"
@@ -669,9 +696,14 @@ class Simulator:
                         or binding.get("sessionRoot") != str(session) or binding.get("libraryRoot") != str(env.library)
                         or binding.get("profileID") != profile or prepared.get("instanceStorage") != binding or client.descriptor.get("instanceStorage") != binding):
                     raise AtlasError("storage_unavailable", "Runtime did not prepare a verified persistent transaction")
-                if options.get("virtualIdentity"):
-                    _verify_virtual_identity(session, binding, options["virtualIdentity"])
                 occupancy.update(item)
+                if options.get("virtualIdentity"):
+                    if binding.get("virtualPeerEnabled") is not False:
+                        _verify_virtual_identity(session, binding, options["virtualIdentity"])
+                    elif explicit_identity:
+                        raise AtlasError("virtual_identity_unsupported",
+                                         f"Firmware {profile} does not support --virtual-serial or --virtual-address",
+                                         exit_code=2)
             self.registry.save_session(item)
             command = env.command("serve", session, "--no-discovery", "--approved-identity-sha256", digest)
             item["helper_launch_requested"] = True
@@ -709,6 +741,14 @@ class Simulator:
             self.registry.save_session(item)
             return {"status": "started", "session": item, "state": state, "first_frame_sequence": first_sequence}
         except (AtlasError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            if (isinstance(error, AtlasError) and error.code == "virtual_identity_unsupported"
+                    and item["phase"] == "prepared" and item.get("transaction_id")):
+                try:
+                    self._discard_unstarted_preparation(item, env, deadline)
+                except (AtlasError, OSError, ValueError) as cleanup:
+                    error.details["cleanup_error"] = str(cleanup)
+                else:
+                    raise
             if item["phase"] == "preparing" and self._clear_clean_preparation(item):
                 if isinstance(error, (AtlasError, KeyboardInterrupt)):
                     raise
@@ -728,6 +768,15 @@ class Simulator:
                 error.details["session"] = item
                 raise
             raise AtlasError("up_failed", str(error), session=item) from error
+
+    def _discard_unstarted_preparation(self, item, env, deadline):
+        self.registry.save_session(item)
+        with self._container_lease(self._container_root(item), item) as (_, session_fd):
+            if self._has_run(session_fd) or not self._control_socket_idle(Path(item["session"]), session_fd):
+                raise AtlasError("stop_unverified", "Run evidence appeared before discarding the preparation")
+            env.call("instance-storage-finish", "--instance-id", item["instance_id"],
+                     "--session", item["session"], timeout=deadline.check())
+        self._settle_down(item, False, None, None, deadline.check(), discard=True)
 
     def _clear_clean_preparation(self, item):
         if (item["borrowed"] or item["phase"] != "preparing" or item.get("transaction_id")

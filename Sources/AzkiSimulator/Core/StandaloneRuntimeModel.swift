@@ -147,19 +147,20 @@ final class StandaloneRuntimeModel {
     @ObservationIgnored private let esp32Bridge = ESP32BridgeSession()
     @ObservationIgnored private var stopping: Task<Bool, Never>?
 
-    // The optional owned process permits deterministic authored lifecycle tests.
-    // Normal application construction supplies neither argument.
+    // Optional owned resources permit deterministic lifecycle tests.
     init(ownedHelper: Process? = nil, helperOutput: FileHandle? = nil, helperIsStarting: Bool = false,
          firmwareService: BundledFirmwareService = BundledFirmwareService(),
          maximumRuntimeSeconds: Int = StandaloneRunLimits.unlimited,
          modelConstraint: String? = nil, instanceID: UUID? = nil, ownedStorageSession: URL? = nil,
-         firmwareRoot: URL = SimulatorDataLocations.firmwareRoot) {
+         firmwareRoot: URL = SimulatorDataLocations.firmwareRoot,
+         ownedInstanceReservation: SimulatorInstanceOccupancy.Owner? = nil) {
         precondition(StandaloneRunLimits.isValid(maximumRuntimeSeconds))
         self.maximumRuntimeSeconds = maximumRuntimeSeconds
         self.modelConstraint = modelConstraint
         self.instanceID = instanceID
         self.firmwareRoot = firmwareRoot
         self.storageSession = ownedStorageSession
+        self.instanceOwner = ownedInstanceReservation
         if let instanceID, let saved = UserDefaults.standard.dictionary(forKey: "AzkiDebugger." + instanceID.uuidString.lowercased()) {
             debuggerEnabled = saved["enabled"] as? Bool ?? false
             debuggerWaitForAttach = saved["waitForAttach"] as? Bool ?? false
@@ -702,19 +703,27 @@ final class StandaloneRuntimeModel {
     /// Ask the helper to recover this instance's interrupted on-disk state
     /// (staging, half-written commits, stale per-run files). Older engines lack
     /// the action, so every failure is logged and treated as non-fatal.
-    @discardableResult private func resetInstanceOnDisk() async -> Bool {
-        guard let instanceID, helper == nil, !isServing else { return false }
+    private enum InstanceResetResult: Equatable {
+        case completed
+        case active
+        case failed
+    }
+
+    @discardableResult private func resetInstanceOnDisk() async -> InstanceResetResult {
+        guard let instanceID, helper == nil, !isServing else { return .failed }
         let id = instanceID.uuidString.lowercased()
-        struct Receipt: Decodable { let ok: Bool; let recovered: Bool?; let removed: [String]? }
+        struct Receipt: Decodable { let ok: Bool; let active: Bool?; let recovered: Bool?; let removed: [String]? }
         do {
             let receipt = try JSONDecoder().decode(Receipt.self, from: await runHelper(["instance-reset", "--instance-id", id]))
+            if receipt.active == true { return .active }
+            guard receipt.ok else { return .failed }
             if receipt.recovered == true { instanceStorageMessage = "已恢复上次异常退出时未完成的实例数据。" }
             NSLog("[AzkiReset] instance-reset %@ recovered=%d removed=%ld", id, receipt.recovered == true ? 1 : 0,
                   receipt.removed?.count ?? 0)
-            return receipt.ok
+            return .completed
         } catch {
             NSLog("[AzkiReset] instance-reset %@ skipped: %@", id, error.localizedDescription)
-            return false
+            return .failed
         }
     }
 
@@ -751,17 +760,31 @@ final class StandaloneRuntimeModel {
             return false
         }
         clearRuntimeCaches()
-        if let occupancy, instanceOwner == nil {
-            do { instanceOwner = try occupancy.reserve(session: nil, recoveringAppStorage: true) }
+        let previousOwner = instanceOwner
+        if let occupancy {
+            do {
+                if let previousOwner { instanceOwner = try occupancy.reserveReset(previousOwner) }
+                else { instanceOwner = try occupancy.reserve(session: nil, recoveringAppStorage: true) }
+            }
             catch { errorMessage = error.localizedDescription; return false }
         }
         let reset = await resetInstanceOnDisk()
-        if !finished, !reset {
-            statusMessage = "重置未完成：数据盘事务尚待恢复"
+        guard reset == .completed else {
+            if let occupancy, let previousOwner, let reservation = instanceOwner {
+                do {
+                    try occupancy.restoreReservation(previousOwner, replacing: reservation)
+                    instanceOwner = previousOwner
+                } catch { NSLog("[AzkiReset] reservation restore deferred: %@", error.localizedDescription) }
+            }
+            statusMessage = reset == .active ? "重置未完成：实例仍被占用，请稍后重试" : "重置未完成：数据盘恢复尚未确认"
+            errorMessage = statusMessage
             return false
         }
-        storageSession = nil
-        await finishAndReleaseSession()
+        guard await finishAndReleaseSession(storageRecovered: true) else {
+            statusMessage = "重置未完成：存储结算或占用释放尚未确认"
+            errorMessage = instanceStorageMessage
+            return false
+        }
         statusMessage = "实例已重置；已保存的数据与固件设置保留，可重新运行"
         return true
     }
@@ -1097,10 +1120,10 @@ final class StandaloneRuntimeModel {
         return message + (detail.isEmpty ? "" : "\n" + String(detail.suffix(1_024)))
     }
 
-    @discardableResult private func finishAndReleaseSession() async -> Bool {
+    @discardableResult private func finishAndReleaseSession(storageRecovered: Bool = false) async -> Bool {
         if let finalizingSession { return await finalizingSession.value }
         let task = Task { @MainActor in
-            guard await self.finishInstanceStorage() else { return false }
+            if !storageRecovered, !(await self.finishInstanceStorage()) { return false }
             if let occupancy = self.occupancy, let owner = self.instanceOwner {
                 do {
                     try occupancy.release(owner)
@@ -1109,6 +1132,10 @@ final class StandaloneRuntimeModel {
                     self.instanceStorageMessage = error.localizedDescription
                     return false
                 }
+            }
+            if storageRecovered {
+                self.storageSession = nil
+                self.esp32Bridge.archiveStoppedState()
             }
             guard let root = self.ownedSessionRoot else { return true }
             do {
@@ -1138,7 +1165,10 @@ final class StandaloneRuntimeModel {
             let data = try await runHelper(["instance-storage-finish", "--session", directory.path,
                 "--instance-id", instanceID.uuidString.lowercased()])
             let result = try JSONDecoder().decode(SimulatorJSON.self, from: data)
-            instanceStorageMessage = result["committed"]?.bool == true
+            guard result["ok"]?.bool != false, let committed = result["committed"]?.bool else {
+                throw SimulatorError.transport("未收到有效的数据盘结算结果")
+            }
+            instanceStorageMessage = committed
                 ? (result["norPersistent"]?.bool == true
                     ? "本次数据和设备配置已保存。" : "本次 NAND 数据已保存；NOR 配置尚未持久化。")
                 : "本次数据未提交，保留上一快照。\(result["reason"]?.string ?? "请查看会话诊断。")"

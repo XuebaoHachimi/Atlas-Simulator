@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import AzkiSimulator
 
@@ -74,6 +75,45 @@ private actor StorageFinishGate {
 }
 
 extension SimulatorESP32LifecycleTests {
+    @MainActor func testLiveAppKeepsReservationAfterHelperExitUntilFinishReceipt() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/azki-finish-test-" + UUID().uuidString, isDirectory: true)
+        try StandaloneSandboxFiles.createPrivate(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let instance = UUID()
+        let occupancy = SimulatorInstanceOccupancy(library: root, instanceID: instance)
+        let session = root.appendingPathComponent("session", isDirectory: true)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["15"]
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        let helperPID = process.processIdentifier
+        let prepared = try occupancy.reserve(session: session)
+        let owner = try occupancy.refresh(prepared, sessionID: UUID(), helperPID: helperPID)
+        let gate = StorageFinishGate()
+        let model = StandaloneRuntimeModel(ownedHelper: process,
+            firmwareService: BundledFirmwareService(run: { try await gate.run($0) }),
+            instanceID: instance, ownedStorageSession: session, firmwareRoot: root, ownedInstanceReservation: owner)
+        let stop = Task { await model.stop() }
+        await gate.waitUntilEntered()
+
+        XCTAssertFalse(process.isRunning)
+        let marker = root.appendingPathComponent("instances/\(instance.uuidString.lowercased())/.owner.json")
+        let onDisk = try? JSONDecoder().decode(SimulatorInstanceOccupancy.Owner.self, from: Data(contentsOf: marker))
+        XCTAssertEqual(onDisk?.appPID, getpid())
+        XCTAssertEqual(onDisk?.ownerPID, getpid())
+        XCTAssertEqual(onDisk?.helperPID, helperPID)
+        XCTAssertThrowsError(try occupancy.checkAvailable()) { error in
+            XCTAssertEqual(error as? SimulatorError, .invalidSession("该实例正由另一个 App 会话占用"))
+        }
+
+        await gate.release()
+        let stopped = await stop.value
+        XCTAssertTrue(stopped)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertNoThrow(try occupancy.checkAvailable())
+    }
+
     @MainActor func testConcurrentStopsWaitForOneStorageFinish() async {
         let gate = StorageFinishGate()
         let model = StandaloneRuntimeModel(

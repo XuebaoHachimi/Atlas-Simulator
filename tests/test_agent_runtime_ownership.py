@@ -1,4 +1,4 @@
-"""Runtime recovery respects App and CLI reservations before a helper starts."""
+"""Runtime recovery respects App and CLI reservations through preparation and shutdown."""
 from contextlib import closing
 import fcntl
 import hashlib
@@ -56,17 +56,13 @@ class RecoveryOwnershipTests(unittest.TestCase):
         })
         return working_revision
 
-    def test_expired_app_prepare_is_preserved_by_all_three_recovery_paths(self):
-        self.owner()
-        revision = self.prepare()
+    def assert_recovery_preserves_owner(self, revision, now):
         before = self.pending.read_bytes()
         marker = (self.instance / ".owner.json").read_bytes()
-        later = time.time() + maintenance.GRACE_SECONDS + 60
-        self.assertEqual(maintenance.session_state(self.container)[0], "unknown")
-        self.assertFalse((self.session / "control.sock").exists())
-        with patch.object(maintenance.time, "time", return_value=later):
+        with patch.object(maintenance.time, "time", return_value=now):
             cleaned = maintenance.cleanup_sessions(self.library, self.base)
             self.assertEqual(cleaned["reasons"][str(self.container)], "instance-owned")
+            self.assertIn(str(self.container), cleaned["kept"])
             for dry_run in (False, True):
                 report = maintain(self.library, tmp_root=self.base, dry_run=dry_run)
                 self.assertEqual(report["skipped"], [{"instanceID": self.identifier, "reason": "running"}])
@@ -83,12 +79,55 @@ class RecoveryOwnershipTests(unittest.TestCase):
         self.assertTrue((self.session / "instance-data/nand-data.bin").is_file())
         self.assertFalse((self.session / "instance-storage-result.json").exists())
 
-    def test_cli_process_token_matches_and_mismatch_allows_recovery(self):
-        pid = os.getpid()
+    def test_expired_app_prepare_is_preserved_by_all_three_recovery_paths(self):
+        self.owner()
+        revision = self.prepare()
+        self.assertEqual(maintenance.session_state(self.container)[0], "unknown")
+        self.assertFalse((self.session / "control.sock").exists())
+        self.assert_recovery_preserves_owner(revision, time.time() + maintenance.GRACE_SECONDS + 60)
+
+    def test_gui_shutdown_preserves_pending_after_helper_and_socket_exit(self):
+        revision = self.prepare()
+        socket_path = self.session / "control.sock"
+        with socket.socket(socket.AF_UNIX) as server, subprocess.Popen(["/usr/bin/true"]) as helper:
+            server.bind(str(socket_path))
+            server.listen()
+            self.owner(appPID=os.getpid(), helperPID=helper.pid)
+            self.assertEqual(helper.wait(timeout=5), 0)
+        socket_path.unlink()
+        instance_storage._atomic_json(self.session / "state.json", {
+            "pid": helper.pid, "state": "exited", "cleanup": "reaped",
+        })
+        self.assertEqual(maintenance.session_state(self.container)[0], "stopped")
+        self.assertFalse(socket_path.exists())
+        self.assert_recovery_preserves_owner(revision, time.time())
+
+    @staticmethod
+    def process_token(pid):
         raw = subprocess.check_output(["/bin/ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "state=",
                                        "-o", "lstart=", "-o", "command="], text=True)
         uid, _, launch = raw.strip().split(None, 2)
-        token = hashlib.sha256(json.dumps({"uid": int(uid), "launch": launch}, sort_keys=True).encode()).hexdigest()
+        return hashlib.sha256(json.dumps({"uid": int(uid), "launch": launch}, sort_keys=True).encode()).hexdigest()
+
+    def test_app_identity_matches_and_legacy_alias_cannot_override_mismatch(self):
+        pid = os.getpid()
+        self.prepare()
+        self.owner(appPID=pid, appIdentity=self.process_token(pid), helperPID=None)
+        self.assertTrue(maintenance.reset_instance(self.library, self.identifier, finish_sessions=False)["active"])
+        self.owner(appPID=pid, appIdentity="0" * 64, helperPID=None, pid=pid)
+        result = maintenance.reset_instance(self.library, self.identifier, finish_sessions=False)
+        self.assertTrue(result["recovered"])
+        self.assertFalse(self.pending.exists())
+
+    def test_legacy_pid_remains_a_valid_claim(self):
+        self.prepare()
+        self.owner(pid=os.getpid(), helperPID=None)
+        self.assertTrue(maintenance.reset_instance(self.library, self.identifier, finish_sessions=False)["active"])
+        self.assertTrue(self.pending.is_file())
+
+    def test_cli_process_token_matches_and_mismatch_allows_recovery(self):
+        pid = os.getpid()
+        token = self.process_token(pid)
         self.prepare()
         self.owner(owner="cli", helperPID=pid, helperIdentity=token)
         result = maintenance.reset_instance(self.library, self.identifier, finish_sessions=False)
@@ -141,7 +180,7 @@ class RecoveryOwnershipTests(unittest.TestCase):
         self.assertTrue(result["active"])
         self.assertEqual(self.pending.read_bytes(), original)
 
-        self.owner(session=None)
+        self.owner(session=None, appPID=os.getpid(), helperPID=None)
         old = time.time() - maintenance.GRACE_SECONDS - 60
         for node in [self.container, *self.container.rglob("*")]:
             os.utime(node, (old, old))
