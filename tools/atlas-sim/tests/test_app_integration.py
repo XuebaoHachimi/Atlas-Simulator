@@ -18,7 +18,7 @@ from support import fixture, make_session, simulator_at
 from atlas_sim import AtlasError, write_json
 from atlas_sim import cli, params
 from atlas_sim.app_store import APPLE_EPOCH, BINDING, MAX_BYTES, AppStore, FILENAME, _Transaction
-from atlas_sim.ownership import InstanceOccupancy
+from atlas_sim.ownership import InstanceOccupancy, _identity
 from atlas_sim.session import Simulator, process_identity
 
 PROFILE = "miwear.watch.q66@1.2.0"
@@ -370,6 +370,37 @@ class SynchronizationTests(AppFixture):
         self.assertEqual(self.invoke("instance", "delete", "待重试 设备")["status"], "deleted")
         self.assertFalse(self.sim.instances.state(self.sim.registry.read())["deleted_app_ids"][identifier]["pending"])
 
+    def test_delete_by_name_never_prefers_a_new_instance_over_a_pending_delete(self):
+        for legacy in (False, True):
+            name = "旧版同名设备" if legacy else "同名设备"
+            old = self.record(name=name)
+            root = self.sim.env.library / "instances" / old
+            with patch("atlas_sim.ownership._Locked.remove", side_effect=OSError("disk")):
+                with self.assertRaisesRegex(OSError, "disk"):
+                    self.invoke("instance", "delete", old)
+            if legacy:
+                # An interrupted pre-scope deletion already retired its disk.
+                root.rename(root.with_name(".atlas-delete-" + old))
+                with self.sim.registry.edit() as data:
+                    scoped = self.sim.instances.state(data)["deleted_app_ids"]
+                    data["deleted_app_ids"][old] = scoped.pop(old)
+            new = self.record(name=name)
+            before = (self.store.root / FILENAME).read_bytes()
+            registry_before = self.sim.registry.file.read_bytes()
+            with patch.object(InstanceOccupancy, "lease") as lease:
+                for options in ((), ("--keep-app",)):
+                    with self.subTest(legacy=legacy, options=options), self.assertRaises(AtlasError) as error:
+                        self.invoke("instance", "delete", name, *options)
+                    self.assertEqual(error.exception.code, "ambiguous_identity")
+                    self.assertIn("UUID", str(error.exception))
+                    self.assertEqual({row["uuid"] for row in error.exception.details["candidates"]}, {old, new})
+                lease.assert_not_called()
+            self.assertEqual((self.store.root / FILENAME).read_bytes(), before)
+            self.assertEqual(self.sim.registry.file.read_bytes(), registry_before)
+            self.assertEqual(self.invoke("instance", "delete", old.upper())["instance_id"], old)
+            self.assertIn(new, self.store.read())
+            self.assertFalse(self.sim.instances.state(self.sim.registry.read())["deleted_app_ids"][old]["pending"])
+
     def test_library_only_override_never_opens_production_store(self):
         prod_library = self.root / "production-library"
         env = {**os.environ, "ATLAS_SIM_HOME": str(self.sim.env.home), "ATLAS_SIM_LIBRARY": str(self.sim.env.library)}
@@ -430,6 +461,31 @@ class SynchronizationTests(AppFixture):
             self.assertEqual(error.exception.code, code)
         self.assertIn(identifier, self.store.read())
         self.assertFalse(wrong.env.library.exists())
+
+    def test_conflicting_legacy_scope_cannot_publish_binding_for_an_empty_custom_table(self):
+        with self.store.locked(create=True):
+            write_json(self.store.root / FILENAME, {"version": 1, "records": []})
+        marker = self.store.root / BINDING
+        self.assertFalse(marker.exists())
+        with self.sim.registry.edit() as data:
+            self.sim.instances.state(data, write=True)
+        registry_before = self.sim.registry.file.read_bytes()
+        table_before = (self.store.root / FILENAME).read_bytes()
+        library_b = self.root / "library-b"
+        wrong = Simulator(replace(self.sim.env, library=library_b), self.store)
+        with self.assertRaises(AtlasError) as error:
+            self.invoke_on(wrong, "instance", "sync")
+        self.assertEqual(error.exception.code, "app_scope_mismatch")
+        self.assertFalse(marker.exists())
+        self.assertEqual((self.store.root / FILENAME).read_bytes(), table_before)
+        self.assertEqual(self.sim.registry.file.read_bytes(), registry_before)
+        self.assertEqual(self.invoke("instance", "sync")["instances"], [])
+        bound = marker.read_bytes()
+        self.assertEqual(json.loads(bound)["library_root"], str(self.sim.env.library))
+        with self.assertRaises(AtlasError) as error:
+            self.invoke_on(wrong, "instance", "sync")
+        self.assertEqual(error.exception.code, "app_scope_mismatch")
+        self.assertEqual(marker.read_bytes(), bound)
 
     def test_legacy_no_sync_alias_requires_evidence_and_migrates_in_its_library(self):
         legacy = self.invoke("instance", "create", "legacy-local", "--profile", PROFILE, "--no-sync-app")
@@ -538,7 +594,7 @@ class OccupancyAndBootTests(AppFixture):
             held.write({**item, "helper_identity": {"uid": os.getuid(), "launch": "old PID identity"}})
         self.assertEqual(self.invoke("instance", "delete", identifier)["status"], "deleted")
 
-    def test_current_native_app_owner_shape_blocks_cli(self):
+    def test_legacy_native_app_helper_pid_blocks_cli(self):
         identifier = self.record()
         occupancy = InstanceOccupancy(self.sim.env.library, identifier)
         with occupancy.lock(create=True):
@@ -547,6 +603,61 @@ class OccupancyAndBootTests(AppFixture):
                 "session": None, "sessionID": None, "helperPID": os.getpid(), "updatedAt": time.time()})
         self.assertEqual(self.real_cli("up", identifier)[1]["error"]["code"], "instance_busy")
         self.assertEqual(self.real_cli("instance", "delete", identifier)[1]["error"]["code"], "instance_busy")
+
+    def test_swift_app_reservation_blocks_up_and_delete_before_start_and_during_teardown(self):
+        identifier = self.record()
+        occupancy = InstanceOccupancy(self.sim.env.library, identifier)
+        planned = self.root / "azki-b-planned" / "session"
+        stopped = self.root / "azki-sim-stopped"
+        descriptor = make_session(stopped)
+        for window, session, session_id in (("before start", planned, None), ("teardown", stopped, descriptor["id"]),
+                                            ("sessionless recovery", None, None)):
+            with self.subTest(window=window), occupancy.lock(create=True):
+                marker = {"version": 1, "owner": "app", "instanceID": identifier, "library": str(self.sim.env.library),
+                          "session": str(session) if session else None, "sessionID": session_id, "helperPID": None,
+                          "appPID": os.getpid(), "ownerPID": os.getpid(), "updatedAt": time.time()}
+                write_json(occupancy.root / ".owner.json", marker)
+            if session:
+                self.assertFalse((session / "control.sock").exists())
+            self.assertFalse((occupancy.storage / "pending.json").exists())
+            for command in (("up", identifier), ("instance", "delete", identifier),
+                            ("instance", "delete", identifier, "--keep-app")):
+                with self.subTest(window=window, command=command):
+                    code, result = self.real_cli(*command, separate_home=True)
+                    self.assertEqual((code, result["error"]["code"]), (1, "instance_busy"))
+            self.assertEqual(json.loads((occupancy.root / ".owner.json").read_bytes()), marker)
+            self.assertIn(identifier, self.store.read())
+
+    def test_app_identity_prevents_unidentified_pid_alias_from_bypassing_a_mismatch(self):
+        identifier = self.record()
+        occupancy = InstanceOccupancy(self.sim.env.library, identifier)
+        identity = _identity(process_identity(os.getpid()))
+        with occupancy.lock(create=True) as held:
+            marker = {"version": 1, "owner": "app", "instanceID": identifier, "library": str(self.sim.env.library),
+                      "session": None, "sessionID": None, "helperPID": None, "updatedAt": time.time(),
+                      "appPID": os.getpid(), "ownerPID": os.getpid(), "appIdentity": identity}
+            write_json(occupancy.root / ".owner.json", marker)
+            with self.assertRaises(AtlasError) as error:
+                held.require_idle(process_identity)
+            self.assertEqual(error.exception.code, "instance_busy")
+            marker["appIdentity"] = _identity({"uid": os.geteuid(), "launch": "previous process"})
+            write_json(occupancy.root / ".owner.json", marker)
+            held.require_idle(process_identity)
+
+    def test_owner_pid_and_legacy_pid_still_block_without_a_helper(self):
+        identifier = self.record()
+        occupancy = InstanceOccupancy(self.sim.env.library, identifier)
+        with occupancy.lock(create=True) as held:
+            marker = {"version": 1, "owner": "app", "instanceID": identifier, "library": str(self.sim.env.library),
+                      "session": None, "sessionID": None, "updatedAt": time.time()}
+            for key in ("ownerPID", "pid"):
+                with self.subTest(key=key):
+                    write_json(occupancy.root / ".owner.json", {**marker, key: os.getpid()})
+                    with self.assertRaises(AtlasError) as error:
+                        held.require_idle(process_identity)
+                    self.assertEqual(error.exception.code, "instance_busy")
+                    write_json(occupancy.root / ".owner.json", {**marker, key: os.getpid(), "updatedAt": 1})
+                    held.require_idle(process_identity)
 
     def test_launch_claim_blocks_other_process_until_prepare_unwinds(self):
         identifier = self.record()

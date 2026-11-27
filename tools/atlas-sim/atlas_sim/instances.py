@@ -83,6 +83,9 @@ class Instances:
                 yield app
 
     def _adopt_app_binding(self, records):
+        # Called with the App lock held, before publishing the shared binding.
+        data = self.registry.read()
+        scope = self.state(data)
         # Development App bundles derive both locations from the same data root.
         root = self.store.root
         if root.name == "Instances":
@@ -95,8 +98,6 @@ class Instances:
             return True
         # An old registry's pairing alone was never shared. Require evidence
         # that one of its previously synced instances actually used this library.
-        data = self.registry.read()
-        scope = self.state(data)
         return any(self._runtime_instance(identifier, data) for identifier in records
                    if identifier in scope["synced_app_ids"])
 

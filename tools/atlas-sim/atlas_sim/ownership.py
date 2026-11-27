@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import sys
@@ -27,6 +28,36 @@ def _identity(token):
     if token is None:
         return None
     return hashlib.sha256(json.dumps(token, sort_keys=True).encode()).hexdigest()
+
+
+def _owner_processes(record):
+    processes = []
+    for pid_key, identity_key in (("appPID", "appIdentity"), ("ownerPID", "ownerIdentity"),
+                                  ("helperPID", "helperIdentity"), ("pid", "pidIdentity")):
+        pid, token = record.get(pid_key), record.get(identity_key)
+        if pid is None and token is None:
+            continue
+        if (type(pid) is not int or not 2 <= pid <= 2**31 - 1
+                or (token is not None and (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token)))):
+            raise ValueError(f"Invalid owner process identity: {pid_key}")
+        processes.append((pid, token))
+    # An older key with no token must not bypass the token for the same PID.
+    identified = {pid for pid, token in processes if token is not None}
+    return tuple((pid, token) for pid, token in dict.fromkeys(processes) if token is not None or pid not in identified)
+
+
+def _owner_process_live(pid, token, updated_at, process_identity):
+    try:
+        observed = process_identity(pid)
+        if observed is None or observed["uid"] != os.geteuid():
+            return False
+        if token is not None and _identity(observed) != token:
+            return False
+        started = time.mktime(time.strptime(observed["launch"][:24], "%a %b %d %H:%M:%S %Y"))
+        return started <= updated_at
+    except (AtlasError, OSError, TypeError, ValueError, KeyError, OverflowError):
+        # An unavailable probe does not prove the reservation is vacant.
+        return True
 
 
 def _listening(session):
@@ -135,27 +166,26 @@ class _Locked:
     def read(self):
         try:
             with os.fdopen(open_regular(OWNER, self.root, private=True), "rb") as stream:
-                content = stream.read(4097)
+                content = stream.read(8193)
         except FileNotFoundError:
             return None
         try:
-            if len(content) > 4096:
+            if len(content) > 8192:
                 raise ValueError("Owner record is too large")
             record = json.loads(content)
-            pid, token = record["helperPID"], record.get("helperIdentity")
-            session, sid = record["session"], record["sessionID"]
+            if not isinstance(record, dict):
+                raise ValueError("Owner record must be an object")
+            session, sid, updated = record.get("session"), record.get("sessionID"), record.get("updatedAt")
             if (type(record["version"]) is not int or record["version"] != 1 or record["owner"] not in ("cli", "app")
                     or record["library"] != str(self.occupancy.library)
                     or record["instanceID"] != self.occupancy.identifier
-                    or (pid is not None and (type(pid) is not int or pid <= 1))
-                    or (token is not None and (not isinstance(token, str) or not token or pid is None))
                     or (sid is not None and not is_uuid(sid))
                     or (session is None and record["owner"] == "cli")
                     or (session is not None and (not isinstance(session, str) or not Path(session).is_absolute()
-                        or ".." in Path(session).parts or str(Path(session)) != session))
-                    or type(record["updatedAt"]) not in (int, float)
-                    or not 0 < record["updatedAt"] < math.inf):
+                        or "\0" in session or ".." in Path(session).parts or str(Path(session)) != session))
+                    or (updated is not None and (type(updated) not in (int, float) or not 0 < updated < math.inf))):
                 raise ValueError("Invalid owner record identity")
+            _owner_processes(record)
             return record
         except (TypeError, ValueError, KeyError, RecursionError) as error:
             raise _busy(self.occupancy.identifier, f"unverified owner record: {error}") from error
@@ -166,19 +196,17 @@ class _Locked:
         owner = self.read()
         if owner is None:
             return
-        observed = process_identity(owner["helperPID"]) if owner["helperPID"] else None
-        # Swift App markers currently carry a same-user PID without a launch
-        # token. A live App or helper PID is conservatively treated as occupied.
-        if (observed is not None and observed["uid"] == os.geteuid()
-                and (owner["owner"] == "app" or _identity(observed) == owner.get("helperIdentity"))):
-            raise _busy(self.occupancy.identifier, f"a live {owner['owner']} process owns it")
-        if owner["session"] and _listening(Path(owner["session"])):
+        updated = owner.get("updatedAt")
+        for pid, token in _owner_processes(owner):
+            if _owner_process_live(pid, token, math.inf if updated is None else updated, process_identity):
+                raise _busy(self.occupancy.identifier, f"a live {owner['owner']} process owns it")
+        if owner.get("session") and _listening(Path(owner["session"])):
             raise _busy(self.occupancy.identifier, f"the {owner['owner']} control socket is still listening")
 
     @staticmethod
     def belongs(owner, item):
         return bool(owner and owner["owner"] == "cli" and owner["session"] == item["session"]
-                    and owner["sessionID"] in (None, item.get("id")))
+                    and owner.get("sessionID") in (None, item.get("id")))
 
     def write(self, item):
         value = {"version": 1, "owner": "cli", "instanceID": self.occupancy.identifier,

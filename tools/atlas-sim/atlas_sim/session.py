@@ -17,7 +17,7 @@ import sys
 from . import (DIR_FLAGS, AtlasError, Deadline, local_json, open_regular, path, path_contains, private_dir,
                reap_in_background, write_json)
 from .client import MAX_MESSAGE, Client, is_uuid, socket_info, unix_path
-from .app_store import AppStore, PROFILE, same_directory
+from .app_store import AppStore, PROFILE, same_directory, uuid_key
 from . import app_store as app_storage
 from . import env as runtime_environment
 from .env import Environment
@@ -475,12 +475,38 @@ class Simulator:
             self.registry.remove_session(item)
         return {"status": "detached", "sessionID": item["id"], "borrowed": True}
 
+    def _deletion_candidate(self, target, data, records, tombstones):
+        candidates = {row["uuid"]: row for row in self.instances.view(data, records, include_missing=True)
+                      if matches_target(target, row["uuid"], row["alias"], row["display_name"])}
+        history = {**data["deleted_app_ids"], **tombstones}
+        unverified = set()
+        for identifier, row in history.items():
+            if not row.get("pending") or not matches_target(target, identifier, row.get("alias"), row.get("display_name")):
+                continue
+            name = row.get("alias") or identifier
+            candidate = {**row, "uuid": identifier, "alias": name, "display_name": row.get("display_name") or name}
+            if identifier not in tombstones and not self.instances.legacy_library(candidate, records, data, retiring=True):
+                unverified.add(identifier)
+            else:
+                candidates[identifier] = candidate
+        exact = uuid_key(target)
+        if exact in unverified or (unverified and not candidates):
+            raise AtlasError("instance_scope_unverified", "Cannot verify which firmware library owns this unfinished deletion")
+        if exact in candidates:
+            return candidates[exact]
+        if len(candidates) > 1:
+            raise AtlasError("ambiguous_identity", f"Multiple instances match {target!r}. Select the instance UUID",
+                             candidates=list(candidates.values()))
+        return next(iter(candidates.values()), None)
+
     def delete_instance(self, target, *, keep_app=False):
         self.instances.require_library(self.env.library)
         with self.instances.locked() as app, self.registry.lock():
             data = self.registry._read()
             scope = self.instances.state(data, write=True)
             records = app.records if app else {}
+            tombstones = scope["deleted_app_ids"]
+            instance = self._deletion_candidate(target, data, records, tombstones)
             mapped = {row["uuid"]: row for row in self.instances.view(data, records)}
             active_gui = scan_gui_sessions(self.env.library, records, data, mapped)
             try:
@@ -490,34 +516,16 @@ class Simulator:
                     raise
             else:
                 _reject_borrowed(selected)
-            tombstones = scope["deleted_app_ids"]
-            legacy_pending = False
-            try:
-                instance = self.instances.resolve_locked(data, records, target, include_missing=True)
-            except AtlasError as error:
-                if error.code != "instance_not_found" or keep_app:
-                    raise
-                history = {**data["deleted_app_ids"], **tombstones}
-                pending = [{**row, "uuid": key} for key, row in history.items() if row.get("pending")
-                           and matches_target(target, key, row.get("alias"), row.get("display_name"))]
-                if len(pending) > 1:
-                    raise AtlasError("ambiguous_identity", "Multiple unfinished deletions match. Select the instance UUID",
-                                     candidates=pending)
-                if not pending:
-                    if any(matches_target(target, row["uuid"], row["alias"], row.get("display_name"))
-                           and "library_root" not in row and "app_scope" not in row
-                           for row in data["instances"].values()):
-                        raise AtlasError("instance_scope_unverified",
-                                         "Cannot verify which firmware library owns this legacy instance")
-                    raise
-                instance = pending[0]
-                instance["alias"] = instance.get("alias") or instance["uuid"]
-                instance["display_name"] = instance.get("display_name") or instance["alias"]
-                legacy_pending = instance["uuid"] not in tombstones
-                if legacy_pending and not self.instances.legacy_library(instance, records, data, retiring=True):
-                    raise AtlasError("instance_scope_unverified",
-                                     "Cannot verify which firmware library owns this unfinished deletion")
+            if instance is None or (keep_app and instance.get("pending")):
+                if any(matches_target(target, row["uuid"], row["alias"], row.get("display_name"))
+                       and "library_root" not in row and "app_scope" not in row
+                       for row in data["instances"].values()):
+                    raise AtlasError("instance_scope_unverified", "Cannot verify which firmware library owns this legacy instance")
+                raise AtlasError("instance_not_found", f"No instance matches {target!r}")
             identifier = instance["uuid"]
+            legacy_pending = instance.get("pending") and identifier not in tombstones
+            if not instance.get("pending") and instance["source"] != "app":
+                self.registry._resolve(data, "instances", instance["alias"])
             aliases = [name for name, row in data["instances"].items() if row["uuid"] == identifier
                        and (self.instances.in_scope(row, records, data)
                             or (legacy_pending and "app_scope" not in row
