@@ -1,0 +1,121 @@
+"""Local Atlas Simulator automation SDK. Python 3.10+, standard library only."""
+from contextlib import contextmanager
+import json
+import math
+import os
+from pathlib import Path
+import stat
+import tempfile
+from threading import Thread
+import time
+
+__version__ = "0.1.0"
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+class AtlasError(Exception):
+    def __init__(self, code, message, *, exit_code=1, **details):
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+        self.details = details
+
+    def result(self):
+        return {"ok": False, "error": {"code": self.code, "message": str(self)}, **self.details}
+
+
+class Deadline:
+    def __init__(self, seconds):
+        if not isinstance(seconds, (int, float)) or isinstance(seconds, bool) or not math.isfinite(seconds) or seconds <= 0:
+            raise AtlasError("invalid_timeout", "Timeout must be a finite positive number", exit_code=2)
+        self.end = time.monotonic() + seconds
+
+    def remaining(self):
+        return max(0.0, self.end - time.monotonic())
+
+    def check(self):
+        remaining = self.remaining()
+        if not remaining:
+            raise AtlasError("timeout", "Deadline exceeded", exit_code=3)
+        return remaining
+
+    def pause(self, seconds=.1):
+        time.sleep(min(seconds, self.check()))
+
+
+def path(value):
+    return Path(os.path.abspath(Path(value).expanduser()))
+
+
+@contextmanager
+def private_dir(directory):
+    """Open a canonical directory using no-follow descriptors for every component."""
+    directory = Path(directory)
+    if not directory.is_absolute() or ".." in directory.parts or directory.anchor != "/":
+        raise AtlasError("unsafe_directory", f"Expected an absolute private directory: {directory}")
+    fd = os.open("/", DIR_FLAGS)
+    try:
+        for name in directory.parts[1:]:
+            next_fd = os.open(name, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise AtlasError("unsafe_directory", f"Expected owned mode 0700 directory: {directory}")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def open_regular(name, dir_fd=None, *, owned=True, private=False):
+    fd = os.open(name, READ_FLAGS, dir_fd=dir_fd)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or
+            (owned and (info.st_uid != os.getuid() or info.st_nlink != 1)) or
+            (private and stat.S_IMODE(info.st_mode) != 0o600)):
+        os.close(fd)
+        raise AtlasError("unsafe_file", f"Invalid file type, owner, links or mode: {name}")
+    return fd
+
+
+def local_json(directory, name, limit=65536):
+    with private_dir(directory) as fd:
+        with os.fdopen(open_regular(name, fd), "rb") as stream:
+            data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise AtlasError("file_limit", f"JSON exceeds {limit} bytes: {name}")
+    value = json.loads(data)
+    if not isinstance(value, dict):
+        raise AtlasError("invalid_json", f"Expected a JSON object: {name}")
+    return value
+
+
+@contextmanager
+def atomic_output(destination):
+    destination = path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="." + destination.name + ".", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, destination)
+        dir_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def write_json(destination, value):
+    with atomic_output(destination) as stream:
+        stream.write((json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode())
+
+
+def reap_in_background(process):
+    """Reap a detached worker if this SDK process outlives it."""
+    Thread(target=process.wait, name=f"atlas-reap-{process.pid}", daemon=True).start()

@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "timeout": 240,
+  "boot_timeout": 100,
+  "cleanup_timeout": 60,
+  "devices": [
+    {
+      "model": "p67",
+      "profile": "miwear.watch.p67cn@3.101.043@a4ce85647786",
+      "steps": [
+        {
+          "action": "pkg_install",
+          "file": "artifacts/atlas-hub-p67.bin",
+          "select": true,
+          "timeout": 90
+        },
+        {
+          "action": "pkg_list",
+          "kind": "watchface",
+          "timeout": 25
+        },
+        {
+          "action": "screenshot",
+          "mask": true
+        }
+      ]
+    },
+    {
+      "model": "n67",
+      "profile": "miwear.watch.n67cn@3.1.187@6d33afe20089",
+      "steps": [
+        {
+          "action": "pkg_install",
+          "file": "artifacts/atlas-hub-n67.bin",
+          "select": true,
+          "timeout": 90
+        },
+        {
+          "action": "pkg_list",
+          "kind": "watchface",
+          "timeout": 25
+        },
+        {
+          "action": "screenshot",
+          "mask": true
+        }
+      ]
+    },
+    {
+      "model": "n66",
+      "profile": "miwear.watch.n66cn@3.1.32@489f20502ae2",
+      "steps": [
+        {
+          "action": "pkg_install",
+          "file": "artifacts/atlas-hub-n66.bin",
+          "select": true,
+          "timeout": 90
+        },
+        {
+          "action": "pkg_list",
+          "kind": "watchface",
+          "timeout": 25
+        },
+        {
+          "action": "screenshot",
+          "mask": true
+        }
+      ]
+    },
+    {
+      "model": "o66",
+      "profile": "miwear.watch.o66cn@3.1.28@03ac3e2b8325",
+      "steps": [
+        {
+          "action": "pkg_install",
+          "file": "artifacts/atlas-hub-o66.bin",
+          "select": true,
+          "timeout": 90
+        },
+        {
+          "action": "pkg_list",
+          "kind": "watchface",
+          "timeout": 25
+        },
+        {
+          "action": "screenshot",
+          "mask": true
+        }
+      ]
+    },
+    {
+      "model": "q66",
+      "profile": "q66@4.100.177",
+      "steps": [
+        {
+          "action": "pkg_install",
+          "file": "artifacts/atlas-hub-q66.bin",
+          "select": true,
+          "timeout": 90
+        },
+        {
+          "action": "pkg_list",
+          "kind": "watchface",
+          "timeout": 25
+        },
+        {
+          "action": "screenshot",
+          "mask": true
+        }
+      ]
+    }
+  ]
+}

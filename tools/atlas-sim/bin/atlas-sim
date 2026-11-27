@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+engine=${ATLAS_SIM_ENGINE:-/Applications/Azki Simulator.app/Contents/Resources/Engine}
+python="$engine/python/bin/python3.12"
+if [ ! -x "$python" ]; then
+    python=python3
+fi
+PYTHONPATH="$base${PYTHONPATH:+:$PYTHONPATH}" exec "$python" -B -m atlas_sim.cli "$@"

@@ -1,0 +1,254 @@
+"""Native guest package operations, with explicit uncertain outcomes."""
+import hashlib
+import math
+import os
+import re
+import uuid
+
+from . import AtlasError, Deadline, open_regular, path, private_dir
+from .client import is_uuid
+
+MAX_BYTES = 32 << 20
+FACE_ID = re.compile(r"(?:[0-9]{9,12}|L[0-9]{11})")
+_UNKNOWN = {"timeout", "guest_timeout", "guest_outcome_unknown", "guest_protocol", "invalid_response"}
+
+
+def inspect(env, source, profile=None):
+    try:
+        if profile:
+            return env.module("virtual_packages").inspect_watchface(path(source), profile_id=profile)
+        return env.module("packages").inspect_package(path(source))
+    except (ValueError, OSError) as error:
+        raise AtlasError(getattr(error, "code", "package_invalid"), str(error)) from error
+
+
+def _peer(client, command, deadline, options=None):
+    remaining = deadline.check()
+    if remaining < 1.1:
+        raise AtlasError("timeout", "Insufficient time for another guest request", exit_code=3)
+    margin = min(15, max(.1, remaining / 3))
+    inner = min(300, max(1, math.floor(remaining - margin)))
+    return client.request(command, {**(options or {}), "connectionTimeoutSeconds": inner},
+                          timeout=min(remaining, inner + 15))
+
+
+def _binding(status):
+    sid, generation = status.get("sessionID"), status.get("generation")
+    if (not isinstance(sid, str) or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", sid) is None
+            or type(generation) is not int or not 0 <= generation < 2**53
+            or status.get("backendKind", "guest") != "guest"):
+        raise AtlasError("guest_identity", "Runtime did not report a valid guest identity", receipt=status)
+    return {"expected_session_id": sid, "expected_generation": generation}
+
+
+def _host_generation(client, deadline):
+    host = client.request("status", timeout=deadline.check())
+    generation = host.get("generation")
+    if host.get("hostProcessRunning") is not True or type(generation) is not int:
+        raise AtlasError("guest_unavailable", "Guest operations require an active host generation")
+    return generation
+
+
+def _ready(client, deadline):
+    host_generation = _host_generation(client, deadline)
+    state = _peer(client, "guest-status", deadline)
+    bound = _binding(state)
+    peer_profile = state.get("profileID")
+    if (state.get("authenticated") is not True
+            and state.get("authPhase") in (None, "idle", "disconnected", "failed", "error")):
+        state = _peer(client, "guest-connect", deadline, bound)
+    while True:
+        # Connecting may advance the guest link generation without restarting
+        # the host. Bind future writes to the authenticated generation.
+        bound = _binding(state)
+        if peer_profile is not None and state.get("profileID") != peer_profile:
+            raise AtlasError("stale_generation", "Guest profile changed during connection")
+        if state.get("authenticated") is True and state.get("transportReady") is True:
+            if _host_generation(client, deadline) != host_generation:
+                raise AtlasError("stale_generation", "Host session restarted during guest authentication")
+            return bound
+        if state.get("authPhase") in ("failed", "error"):
+            details = state.get("failure")
+            reason = details.get("failureCode") if isinstance(details, dict) else None
+            raise AtlasError("guest_auth_failed",
+                             str(state.get("idleError") or state.get("failureCode") or reason or "Guest authentication failed"),
+                             receipt=state)
+        try:
+            deadline.pause(.2)
+            state = _peer(client, "guest-status", deadline)
+        except AtlasError as error:
+            if error.code in ("timeout", "guest_timeout"):
+                raise AtlasError("guest_auth_timeout", "Guest authentication did not become transport-ready",
+                                 exit_code=3, receipt=state) from error
+            raise
+
+
+def _unknown(command, message, operation_id=None, **extra):
+    return AtlasError("guest_outcome_unknown", message, exit_code=4, status="unknown_outcome",
+                      action=command, operationID=operation_id, **extra)
+
+
+def _operate(client, command, operation_kind, deadline, bound, **arguments):
+    try:
+        accepted = _peer(client, command, deadline, {**bound, **arguments})
+    except KeyboardInterrupt as error:
+        raise _unknown(command, "Interrupted while submitting the guest request") from error
+    except AtlasError as error:
+        if error.details.get("requestMayHaveBeenSent") or error.code in _UNKNOWN:
+            raise _unknown(command, str(error)) from error
+        raise
+    operation_id = accepted.get("operationID")
+    if not is_uuid(operation_id):
+        raise _unknown(command, "Guest returned no valid operationID", receipt=accepted)
+    while True:
+        try:
+            current = _peer(client, "guest-operation", deadline, {**bound, "operationID": operation_id})
+        except (AtlasError, KeyboardInterrupt) as error:
+            raise _unknown(command, str(error) or "Interrupted while polling guest operation", operation_id) from error
+        state = current.get("state")
+        if current.get("operationID") != operation_id or current.get("kind") != operation_kind:
+            raise _unknown(command, "Guest operation identity differs", operation_id, receipt=current)
+        if state != "running":
+            break
+        try:
+            deadline.pause(.2)
+        except (AtlasError, KeyboardInterrupt) as error:
+            raise _unknown(command, str(error) or "Interrupted while polling guest operation", operation_id) from error
+    receipt = current.get("receipt")
+    if (state not in ("completed", "failed") or not isinstance(receipt, dict)
+            or receipt.get("operationID") != operation_id or receipt.get("backendKind") != "guest"
+            or receipt.get("state") != state):
+        raise _unknown(command, "Missing or inconsistent terminal guest receipt", operation_id, receipt=current)
+    if state == "failed":
+        raise AtlasError("guest_operation_failed", str(receipt.get("error") or "Guest reported failure"),
+                         status="failed", operationID=operation_id, receipt=receipt)
+    return {"status": "completed", "operationID": operation_id, "receipt": receipt,
+            "accepted": accepted, "operation": current}
+
+
+def _require(result, condition, message):
+    if not condition:
+        raise AtlasError("guest_receipt_unverified", message, **{**result, "status": "unverified"})
+    return result
+
+
+def _stage(client, source):
+    name = str(uuid.uuid4()) + ".bin"
+    directory = client.root / "incoming"
+    with private_dir(client.root) as root:
+        try:
+            os.mkdir("incoming", 0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+    digest = hashlib.sha256()
+    count = 0
+    with private_dir(directory) as parent, os.fdopen(open_regular(path(source), owned=False), "rb") as original:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as staged:
+                while data := original.read(65536):
+                    count += len(data)
+                    if count > MAX_BYTES:
+                        raise AtlasError("package_limit", "Guest package exceeds 32 MiB")
+                    staged.write(data)
+                    digest.update(data)
+                if not count:
+                    raise AtlasError("invalid_package", "Guest package is empty")
+                staged.flush()
+                os.fsync(staged.fileno())
+        except BaseException:
+            os.unlink(name, dir_fd=parent)
+            raise
+    return directory / name, digest.hexdigest()
+
+
+def _select(client, identifier, deadline, bound):
+    if not isinstance(identifier, str) or FACE_ID.fullmatch(identifier) is None:
+        raise AtlasError("invalid_face_id", "A valid watchface ID is required", exit_code=2)
+    result = _operate(client, "guest-select", "watchface-select", deadline, bound, identifier=identifier)
+    receipt = result["receipt"]
+    target = receipt.get("targetInventory")
+    return _require(result, receipt.get("guestSelectionVerified") is True and isinstance(target, dict)
+                    and target.get("id") == identifier and target.get("current") is True,
+                    "Guest did not confirm the target watchface as current")
+
+
+def install(env, client, source, *, select=False, identifier=None, timeout=90):
+    deadline = Deadline(timeout)
+    bound = _ready(client, deadline)
+    staged, digest = _stage(client, source)
+    retained = False
+    try:
+        if select:
+            report = inspect(env, staged, client.descriptor.get("profileID"))
+            metadata = report.get("metadata") or {}
+            target = metadata.get("faceID")
+            if not isinstance(target, str) or FACE_ID.fullmatch(target) is None:
+                raise AtlasError("invalid_face_id", "--select requires a package with a valid watchface ID", exit_code=2)
+            if identifier is not None and identifier != target:
+                raise AtlasError("package_identity", "Requested watchface ID differs from staged package")
+            identifier = target
+        try:
+            result = _operate(client, "guest-install", "install", deadline, bound,
+                              fileName=staged.name, sha256=digest)
+        except AtlasError as error:
+            if error.code == "guest_outcome_unknown":
+                retained = True
+                error.details.update(incoming=str(staged), sha256=digest)
+            raise
+        _require(result, result["receipt"].get("guestInstallerAccepted") is True,
+                 "Guest installer acceptance is unverified")
+        result.update(sha256=digest, selected=False)
+        if select:
+            try:
+                result["selection"] = _select(client, identifier, deadline, bound)
+            except AtlasError as error:
+                error.details.update(installed=True, installation=result)
+                raise
+            result["selected"] = True
+        return result
+    finally:
+        if not retained:
+            try:
+                with private_dir(staged.parent) as fd:
+                    os.unlink(staged.name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+
+def select(client, identifier, *, timeout=60):
+    deadline = Deadline(timeout)
+    return _select(client, identifier, deadline, _ready(client, deadline))
+
+
+def inventory(client, kind, *, timeout=60):
+    if kind not in ("watchface", "quickapp"):
+        raise AtlasError("invalid_kind", "Choose watchface or quickapp", exit_code=2)
+    deadline = Deadline(timeout)
+    result = _operate(client, "guest-inventory", "inventory", deadline, _ready(client, deadline), kind=kind)
+    receipt = result["receipt"]
+    entries = receipt.get("inventory")
+    return _require(result, receipt.get("guestInventoryVerified") is True and receipt.get("readOnly") is True
+                    and receipt.get("inventoryKind") == kind and isinstance(entries, list)
+                    and all(isinstance(entry, dict) and isinstance(entry.get("id"), str) for entry in entries),
+                    "Guest inventory receipt is unverified")
+
+
+def uninstall(client, identifier, fingerprint=None, *, timeout=60):
+    deadline = Deadline(timeout)
+    if fingerprint is None:
+        entries = inventory(client, "quickapp", timeout=deadline.check())["receipt"]["inventory"]
+        matches = [entry.get("fingerprint") for entry in entries if entry.get("id") == identifier]
+        if len(matches) != 1 or not isinstance(matches[0], str):
+            raise AtlasError("package_not_found", "Quick app fingerprint was not verified in guest inventory")
+        fingerprint = matches[0]
+    result = _operate(client, "guest-uninstall", "quickapp-uninstall", deadline, _ready(client, deadline),
+                      identifier=identifier, fingerprint=fingerprint)
+    receipt = result["receipt"]
+    entries = receipt.get("afterInventory")
+    return _require(result, receipt.get("guestUninstallVerified") is True and receipt.get("packageID") == identifier
+                    and isinstance(entries, list)
+                    and all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] != identifier
+                            for row in entries),
+                    "Guest did not verify removal of the requested application")
