@@ -395,6 +395,64 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual({str(file.relative_to(destination)): file.read_bytes()
                           for file in destination.rglob("*") if file.is_file()}, before)
 
+    def test_crash_report_reuse_checks_running_state_and_elf_request_and_bytes(self):
+        destination = self.base / "report"
+        state = {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}
+        env = environment(self.base)
+        elf = self.base / "input.elf"
+        elf.write_bytes(b"\x7fELForiginal")
+        other = self.base / "other.elf"
+        other.write_bytes(elf.read_bytes())
+        report = debug.crash_report(env, self.client, state, destination, elf=elf)
+        before = (destination / "manifest.json").read_bytes()
+        with patch("atlas_sim.debug._collect_report") as capture:
+            for changed, requested in (({**state, "hostProcessRunning": True}, elf), (state, other), (state, None)):
+                with self.subTest(state=changed["hostProcessRunning"], elf=requested), self.assertRaises(AtlasError) as err:
+                    debug.crash_report(env, self.client, changed, destination, elf=requested)
+                self.assertEqual(err.exception.code, "crash_report_conflict")
+            self.assertEqual(debug.crash_report(env, self.client, state, destination, elf=elf), report)
+            elf.write_bytes(b"\x7fELFmodified")
+            with self.assertRaisesRegex(AtlasError, "Requested ELF differs"):
+                debug.crash_report(env, self.client, state, destination, elf=elf)
+            capture.assert_not_called()
+        self.assertEqual((destination / "manifest.json").read_bytes(), before)
+
+    def test_crash_report_reuse_refuses_missing_or_tampered_referenced_files(self):
+        destination = self.base / "report"
+        state = {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}
+        env = environment(self.base)
+        private_file(self.run, "fault-scb.txt", b"CFSR=0x00008200")
+        private_file(self.run, "uart0.log", b"log")
+        width, height = self.client.geometry
+        frame = struct.pack("<8s6I", b"Q66FRAME", 1, 2, width, height, width * 2, 1) + bytes(width * height * 2)
+        private_file(self.run, "lcd-frame.raw", frame)
+        report = debug.crash_report(env, self.client, state, destination)
+        manifest = (destination / "manifest.json").read_bytes()
+        self.assertEqual(report["frame"]["sha256"], hashlib.sha256((destination / "frame.png").read_bytes()).hexdigest())
+        self.assertEqual(report["diagnostics"]["fault-scb.txt"]["sha256"], hashlib.sha256(b"CFSR=0x00008200").hexdigest())
+        with patch("atlas_sim.debug._collect_report") as capture:
+            for name in ("frame.png", "fault-scb.txt", "logs/uart0.log", "logs/logs.json"):
+                node = destination / name
+                data = node.read_bytes()
+                with self.subTest(name=name, change="missing"):
+                    node.unlink()
+                    with self.assertRaises(AtlasError) as err:
+                        debug.crash_report(env, self.client, state, destination)
+                    self.assertEqual(err.exception.code, "crash_report_conflict")
+                    self.assertFalse(node.exists())
+                with self.subTest(name=name, change="modified"):
+                    # Keep the PNG signature intact to exercise the digest, not the format check.
+                    altered = data + b"extra" if name == "frame.png" else b"tampered"
+                    private_file(node.parent, node.name, altered)
+                    with self.assertRaises(AtlasError) as err:
+                        debug.crash_report(env, self.client, state, destination)
+                    self.assertEqual(err.exception.code, "crash_report_conflict")
+                    self.assertEqual(node.read_bytes(), altered)
+                node.write_bytes(data)
+            self.assertEqual(debug.crash_report(env, self.client, state, destination), report)
+            capture.assert_not_called()
+        self.assertEqual((destination / "manifest.json").read_bytes(), manifest)
+
     def test_crash_report_collects_everything_before_publishing_and_cleans_failed_stage(self):
         destination = self.base / "report"
         state = {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}
@@ -451,6 +509,24 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(report["registers"]["CFSR"]["source"], report["registers"]["BFAR"]["source"])
                 self.assertEqual((dest / "fault-scb.txt").read_bytes(), fault)
                 self.assertEqual(report["exit_registers"]["BFAR"]["value"], "0x20000022")
+
+    def test_eleven_word_fault_scb_keeps_cfsr_when_exit_sample_is_unavailable(self):
+        state = {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}
+        fault = (b"00000000e000ed00: 0x00000000 0x00000000 0x00000000 0x00000000\n"
+                 b"00000000e000ed10: 0x00000000 0x00000000 0x00000000 0x00000000\n"
+                 b"00000000e000ed20: 0x00000000 0x00000000 0x00008200\n")
+        private_file(self.run, "fault-scb.txt", fault)
+        for index, exit_snapshot in enumerate((None, b"CFSR=0x00000400", b"BFAR=0x20001234")):
+            if exit_snapshot is not None:
+                (self.run / "scb.txt").write_bytes(exit_snapshot)
+            destination = self.base / f"incomplete-exit-{index}"
+            report = debug.crash_report(environment(self.base), self.client, state, destination)
+            with self.subTest(exit_snapshot=exit_snapshot):
+                self.assertEqual(report["scb_sample"], "fault")
+                self.assertEqual(report["registers"]["CFSR"],
+                                 {"value": "0x00008200", "valid": True, "source": "fault-scb.txt"})
+                self.assertEqual(report["registers"]["BFAR"], {"value": None, "valid": False, "source": None})
+                self.assertEqual((destination / "fault-scb.txt").read_bytes(), fault)
 
     def test_qemu_scb_memory_dump_uses_cortex_m_word_addresses(self):
         fields = debug._registers({"scb.txt":

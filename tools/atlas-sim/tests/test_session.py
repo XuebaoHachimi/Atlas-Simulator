@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from support import environment, fixture, make_session, private_file
 from atlas_sim import AtlasError, Deadline, write_json
-from atlas_sim import logs, snapshots
+from atlas_sim import logs, snapshots, vision
 from atlas_sim.client import Client, unix_path
 from atlas_sim.session import Simulator, _start, reserve
 
@@ -124,8 +124,13 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(_env.pins(), self.item["environment"])
             return {"ok": True, "transactionID": self.transaction, "committed": True}
 
+        def capture(_env, _client, output):
+            self.order.append("frame")
+            private_file(Path(output).parent, Path(output).name, vision.png(1, 1, bytes(3)))
+            return {"path": str(output)}
+
         export = logs.export
-        with patch("atlas_sim.vision.capture", side_effect=lambda *_a, **_k: self.order.append("frame") or {"path": "frame"}), \
+        with patch("atlas_sim.vision.capture", side_effect=capture), \
              patch("atlas_sim.env.Environment.call", autospec=True, side_effect=commit), \
              patch("atlas_sim.logs.export", side_effect=lambda *a, **k: self.order.append("export") or export(*a, **k)), \
              patch.object(self.sim, "_retire", side_effect=lambda *_: self.order.append("retire")), \
@@ -289,6 +294,130 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual((destination / "uart0.log").read_bytes(), b"full log")
         self.assertFalse(session.exists())
         self.client.request.assert_called_once()
+        finish.assert_called_once()
+
+    def test_stopped_checkpoint_releases_stale_socket_only_with_verified_completion(self):
+        self.sim.down("band")
+        stored = self.sim.registry.session("band")
+        self.assertEqual(stored["phase"], "stopped")
+        self.assertNotIn("host_completion_verified", stored["stopped"])
+        session = Path(self.item["session"])
+        self._write_rollback()
+        binding = json.loads((session / "instance-storage.json").read_text())
+        plan = {"identity": {"instanceStorage": binding}}
+        env = self.sim.env
+        plan["approvalDigest"] = env.module("minative")._digest(plan["identity"])
+        self.client.descriptor["approvalDigest"] = plan["approvalDigest"]
+        write_json(session / "session.json", self.client.descriptor)
+        write_json(session / "backend-plan.json", plan)
+        run = self.raw_log.parent
+        result = run / "result.json"
+        write_json(result, {"exit": 0})
+        write_json(run / "runner-process.json", {"pid": 98, "supervisorPID": 99})
+        info = run.stat()
+        write_json(session / "developer-run.json",
+                   {"version": 1, "mode": "developer-inner-sandbox", "approvalDigest": plan["approvalDigest"],
+                    "sessionID": self.client.id, "transactionID": self.transaction, "run": run.name,
+                    "runDevice": info.st_dev, "runInode": info.st_ino, "supervisorPID": 99, "runnerPID": 98,
+                    "corePID": 97, "exitCode": 0, "cleanup": "reaped", "state": "exited", "reason": "stopped",
+                    "resultSHA256": hashlib.sha256(result.read_bytes()).hexdigest()})
+        developer = env.module("developer_storage")
+        with patch.object(developer, "_dead"), patch.object(developer, "_group_members", return_value=[]), \
+             patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction, "committed": True}) as finish:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                endpoint = session / "control.sock"
+                listener.bind(str(endpoint))
+                endpoint.chmod(0o600)
+                listener.listen()
+                with self.assertRaisesRegex(AtlasError, "socket still has a listener"):
+                    self.sim.down("band", commit=True)
+            original = result.read_bytes()
+            result.write_bytes(b"changed")
+            with self.assertRaisesRegex(AtlasError, "changed after the supervisor"):
+                self.sim.down("band")
+            self.assertTrue(self.raw_log.is_file())
+            result.write_bytes(original)
+            done = self.sim.down("band")
+        self.assertTrue(done["committed"])
+        self.assertFalse(session.exists())
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+        self.client.request.assert_called_once()
+        finish.assert_called_once()
+
+    def test_tail_and_archive_paths_cannot_overlap_before_stop_or_commit(self):
+        base = self.root / "out"
+        base.mkdir(mode=0o700)
+        alias = self.root / "alias"
+        alias.symlink_to(base, target_is_directory=True)
+        cases = ((base, base), (base / "last.png", base), (base, base / "logs"), (alias / "last.png", base))
+        with patch("atlas_sim.env.Environment.call") as finish:
+            for frame, archive in cases:
+                with self.subTest(frame=frame, archive=archive), self.assertRaises(AtlasError) as err:
+                    self.sim.down("band", commit=True, tail_frame=frame, export_logs=archive)
+                self.assertEqual(err.exception.code, "output_conflict")
+            self.assertNotIn("commit_requested", self.sim.registry.session("band"))
+            item = self.sim.registry.session("band")
+            item["archives"] = {str(base): None}
+            self.sim.registry.save_session(item)
+            with self.assertRaisesRegex(AtlasError, "paths overlap"):
+                self.sim.down("band", tail_frame=alias / "last.png")
+            finish.assert_not_called()
+        self.client.request.assert_not_called()
+
+    def test_reused_tail_frame_must_match_digest_even_if_png_still_exists(self):
+        output = self.root / "tail.png"
+        expected = vision.png(1, 1, b"\x00\x00\x00")
+        replacement = vision.png(1, 1, b"\xff\xff\xff")
+
+        def capture(_env, _client, target):
+            private_file(Path(target).parent, Path(target).name, expected)
+            return {"path": str(target)}
+
+        with patch("atlas_sim.vision.capture", side_effect=capture):
+            stopped = self.sim.down("band", tail_frame=output)
+        receipt = stopped["session"]["tail_frame"]
+        self.assertEqual(receipt["png_sha256"], hashlib.sha256(expected).hexdigest())
+        with patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction,
+                   "committed": True}) as finish:
+            output.write_bytes(replacement)
+            with self.assertRaises(AtlasError) as err:
+                self.sim.down("band", commit=True, tail_frame=output)
+            self.assertEqual(err.exception.code, "tail_frame_conflict")
+            self.assertEqual(output.read_bytes(), replacement)
+            output.unlink()
+            with self.assertRaisesRegex(AtlasError, "Cannot verify the tail frame"):
+                self.sim.down("band", commit=True)
+            finish.assert_not_called()
+            self.assertTrue(self.raw_log.exists())
+            private_file(output.parent, output.name, expected)
+            self.assertTrue(self.sim.down("band", commit=True)["committed"])
+        self.assertFalse(self.raw_log.exists())
+
+    def test_tail_frame_tampering_during_helper_exit_blocks_container_release(self):
+        output = self.root / "tail.png"
+        altered = vision.png(1, 1, b"\xff\x00\x00")
+        width, height = self.client.geometry
+        frame = struct.pack("<8s6I", b"Q66FRAME", 1, 12, width, height, width * 2, 1) + bytes(width * height * 2)
+        private_file(self.raw_log.parent, "lcd-frame.raw", frame)
+        self.sim.down("band")
+
+        def on_retire(*_):
+            output.write_bytes(altered)
+
+        with patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction,
+                   "committed": True}) as finish, patch.object(self.sim, "_retire", side_effect=on_retire):
+            with self.assertRaises(AtlasError) as err:
+                self.sim.down("band", commit=True, tail_frame=output)
+            self.assertEqual(err.exception.code, "tail_frame_conflict")
+            self.assertEqual(output.read_bytes(), altered)
+            self.assertTrue(self.raw_log.exists())
+            receipt = self.sim.registry.session("band")["tail_frame"]
+            self.assertNotEqual(receipt["png_sha256"], hashlib.sha256(altered).hexdigest())
+            # Select a different output to recapture from the preserved run.
+            replacement = self.root / "recaptured.png"
+            done = self.sim.down("band", tail_frame=replacement)
+            self.assertEqual(done["tail_frame"]["png_sha256"], hashlib.sha256(replacement.read_bytes()).hexdigest())
+        self.assertFalse(self.raw_log.exists())
         finish.assert_called_once()
 
     def test_deleted_archive_is_rebuilt_only_if_raw_digests_still_match(self):
@@ -562,6 +691,84 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(list(self.root.glob("atl-*")), [])
         self.assertEqual(called.call_count, 4)
 
+    def test_empty_session_and_atomic_descriptor_staging_can_be_cleaned(self):
+        def runtime(action, *args, **kwargs):
+            if action == "instance-parameters":
+                return {"start_options": {"skipOOBE": True}}
+            root = Path(args[args.index("--session-root") + 1])
+            session = root / "session"
+            stage = ".session.json." + "a" * 32
+            if descriptor_stage == "complete":
+                make_session(session)
+                (session / "session.json").rename(session / stage)
+            else:
+                session.mkdir(mode=0o700)
+                if descriptor_stage == "partial":
+                    private_file(session, stage, b'{\n  "version":')
+            prepared = root / "prepared"
+            prepared.mkdir(mode=0o700)
+            source = prepared / "project/backend/src"
+            source.mkdir(mode=0o700, parents=True)
+            source.parent.chmod(0o755)
+            private_file(source, "runner.py", b"unfinished")
+            raise AtlasError("prepare_failed", "stopped before publishing session.json")
+
+        engine = MagicMock()
+        engine._manifest.return_value = {"files": {"project/backend/src/runner.py": {"bytes": 20, "executable": False}}}
+        for descriptor_stage in (None, "partial", "complete"):
+            with self.subTest(descriptor_stage=descriptor_stage), patch("atlas_sim.env.Environment.call", side_effect=runtime), \
+                 patch("atlas_sim.env.Environment.module", return_value=engine):
+                with self.assertRaisesRegex(AtlasError, "before publishing session.json"):
+                    self.sim.up("band")
+                self.assertEqual(self.sim.registry.read()["sessions"], {})
+                self.assertEqual(list(self.root.glob("atl-*")), [])
+
+    def test_partial_cleanup_preserves_storage_evidence_and_unknown_entries(self):
+        engine = MagicMock()
+        engine._manifest.return_value = {"files": {}}
+        for index, name in enumerate(("session/instance-data", "session/instance-storage-result.json",
+                                      "session/developer-run.json", "session/unknown.json",
+                                      "session/.session.json." + "a" * 32,
+                                      "session/.session.json." + "b" * 32,
+                                      "prepared/project/unknown.bin", "unexpected.json")):
+            alias = f"partial-{index}"
+            instance = self.sim.registry.create(alias, "profile")
+            root, _, identity = reserve()
+            session = root / "session"
+            descriptor = make_session(session)
+            node = root / name
+            if name.endswith("instance-data"):
+                node.mkdir(mode=0o700)
+                node = node / "working.bin"
+            if not node.parent.exists():
+                node.parent.mkdir(mode=0o700, parents=True)
+                (root / "prepared").chmod(0o700)
+            evidence = b"preserve"
+            if node.name == ".session.json." + "a" * 32:
+                evidence = json.dumps({**descriptor, "instanceStorage": {"available": False}}).encode()
+            if node.name == ".session.json." + "b" * 32:
+                evidence = json.dumps({**descriptor, "directory": str(self.root / "foreign")}).encode()
+            private_file(node.parent, node.name, evidence)
+            # Include an ephemeral orphan too, so a failed whitelist check
+            # cannot fall through to nonpersistent release in down.
+            instance_id = None if name == "unexpected.json" else instance["uuid"]
+            registry = self.sim.registry
+            item = {"alias": alias if instance_id else alias + "-temp", "phase": "preparing", "borrowed": False,
+                    "container": str(root), "container_identity": identity, "instance_id": instance_id,
+                    "session": str(session), "environment": self.sim.env.pins()}
+            registry.claim_session(item)
+            with self.subTest(name=name), patch("atlas_sim.env.Environment.module", return_value=engine), \
+                 patch("atlas_sim.env.Environment.call") as runtime:
+                with self.assertRaises(AtlasError) as err:
+                    self.sim.up(item["alias"], profile=None if instance_id else "profile")
+                self.assertEqual(err.exception.code, "session_exists")
+                with self.assertRaises(AtlasError) as err:
+                    self.sim.down(item["alias"])
+                self.assertEqual(err.exception.code, "unsafe_release")
+                runtime.assert_not_called()
+            self.assertEqual(node.read_bytes(), evidence)
+            self.assertEqual(registry.session(item["alias"])["phase"], "preparing")
+
     def test_partial_recovery_checks_pending_owner_and_exclusive_leases(self):
         container, _, identity = reserve()
         session = container / "session"
@@ -656,6 +863,47 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(self.sim.down(name, discard=True)["status"], "rolled_back")
             self.assertFalse(Path(item["container"]).exists())
 
+    def test_helper_exits_before_socket_and_no_start_intent_allows_settlement(self):
+        options = {"serial": "TEST", "address": "02:11:22:33:44:55"}
+        prepare = self._prepare(True, {"skipOOBE": True, "virtualIdentity": options}, options, socket_ready=False)
+        helper = MagicMock(pid=91234)
+        helper.poll.return_value = 1
+
+        def runtime(action, *args, **kwargs):
+            if action != "instance-storage-finish":
+                return prepare(action, *args, **kwargs)
+            session = Path(args[args.index("--session") + 1])
+            binding = json.loads((session / "instance-storage.json").read_text())
+            receipt = {"ok": True, "version": 1, "instanceID": binding["instanceID"],
+                       "transactionID": binding["transactionID"], "committed": False,
+                       "consistency": "previous-snapshot-preserved", "previousRevision": None, "revision": None}
+            write_json(session / "instance-storage-result.json", receipt)
+            return receipt
+
+        with patch("atlas_sim.env.Environment.call", side_effect=runtime), \
+             patch("atlas_sim.session.subprocess.Popen", return_value=helper), \
+             patch("atlas_sim.session.reap_in_background"), patch("atlas_sim.session.process_identity", return_value=None), \
+             patch("atlas_sim.session._start") as start:
+            with self.assertRaises(AtlasError) as returned:
+                self.sim.up("band")
+            self.assertEqual(returned.exception.code, "helper_exited")
+            item = self.sim.registry.session("band")
+            self.assertIs(item["start_requested"], False)
+            self.assertEqual(item["helper_pid"], helper.pid)
+            start.assert_not_called()
+            # Both a sent request and an old record without the marker
+            # are ambiguous and must stay out of the unstarted path.
+            self.assertFalse(self.sim._known_unstarted({**item, "start_requested": True}))
+            self.assertFalse(self.sim._known_unstarted({key: value for key, value in item.items() if key != "start_requested"}))
+            with patch("atlas_sim.session.process_identity", return_value={"uid": os.getuid()}):
+                self.assertFalse(self.sim._known_unstarted(item))
+            with self.assertRaises(AtlasError) as rolled:
+                self.sim.down("band", commit=True)
+            self.assertEqual(rolled.exception.code, "storage_rolled_back")
+            self.assertTrue(self.sim.registry.session("band")["never_started"])
+            self.assertEqual(self.sim.down("band", discard=True)["status"], "rolled_back")
+        self.assertFalse(Path(item["container"]).exists())
+
     def _prepare(self, expected_skip, saved, expected_identity, *, actual=None, wrong_skip=False, socket_ready=True):
         digest = "a" * 64
 
@@ -694,11 +942,15 @@ class PreparationTests(unittest.TestCase):
                 "skip_oobe": True, "virtual_serial": override["serial"], "virtual_address": override["address"]}))):
             alias = f"boot-{i}"
             self.sim.registry.create(alias, "profile")
+            def start(_client, _deadline):
+                self.assertIs(self.sim.registry.session(alias)["start_requested"], True)
+                return {"generation": 7}
+
             with self.subTest(alias=alias), patch("atlas_sim.env.Environment.call",
                     side_effect=self._prepare(skip, saved, expected)), \
                  patch("atlas_sim.session.subprocess.Popen", return_value=MagicMock(pid=41200)), \
                  patch("atlas_sim.session.reap_in_background"), patch("atlas_sim.session.process_identity", return_value=None), \
-                 patch("atlas_sim.session._start", return_value={"generation": 7}), \
+                 patch("atlas_sim.session._start", side_effect=start), \
                  patch("atlas_sim.vision.wait_stable_frame", return_value=5):
                 self.assertEqual(self.sim.up(alias, **extra)["first_frame_sequence"], 5)
 

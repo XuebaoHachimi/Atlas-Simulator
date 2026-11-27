@@ -8,10 +8,12 @@ import struct
 import tempfile
 from pathlib import Path
 
-from . import AtlasError, atomic_output, local_json, open_regular, path, write_json
+from . import AtlasError, atomic_output, local_json, open_regular, path, private_dir, write_json
 from . import logs, vision
 
 REGISTERS = ("BFAR", "CFSR", "PC", "LR")
+_DIAGNOSTICS = {"fault": ("fault-registers.txt", "fault-scb.txt"), "exit": ("registers.txt", "scb.txt")}
+_PNG = b"\x89PNG\r\n\x1a\n"
 _REGISTER = re.compile(r"\b(BFAR|CFSR|PC|LR|R15|R14)\b\s*(?:[:=]\s*)?(?:0x)?([0-9a-f]{1,8})\b", re.I)
 _SCB_WORDS = re.compile(r"^\s*([0-9a-f]{8,16}):((?:\s+0x[0-9a-f]{8})+)\s*$", re.I | re.M)
 _SCB_ADDRESS = {0xE000ED28: "CFSR", 0xE000ED38: "BFAR"}
@@ -39,10 +41,12 @@ def _read_diagnostic(fd, name, destination):
             data = stream.read(limit + 1)
     except FileNotFoundError:
         return None, {"missing": True, "missing_verified": True, "bytes": 0}
+    payload = data[:limit]
     with atomic_output(destination) as stream:
-        stream.write(data[:limit])
-    return data[:limit].decode(errors="replace"), {"missing": False, "bytes": min(len(data), limit),
-                                                   "truncated": len(data) > limit}
+        stream.write(payload)
+    return payload.decode(errors="replace"), {"missing": False, "bytes": len(payload),
+                                               "sha256": hashlib.sha256(payload).hexdigest(),
+                                               "truncated": len(data) > limit}
 
 
 def _registers(texts):
@@ -162,15 +166,78 @@ def capture_retained_frame(env, client, state, output, *, mask=False):
         return _save_retained_frame(env, client, state, output, fd, mask=mask)
 
 
-def _existing_report(destination, session_id, generation):
+def artifact_digest(name, directory_fd=None, *, png=False, private=True):
+    """Hash a stable file and confirm the path still names the opened inode."""
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    digest = hashlib.sha256()
+    size = 0
+    with os.fdopen(open_regular(name, directory_fd, owned=private, private=private), "rb") as stream:
+        before = identity(os.fstat(stream.fileno()))
+        if png:
+            header = stream.read(len(_PNG))
+            if header != _PNG:
+                raise ValueError("File is not a PNG")
+            digest.update(header)
+            size += len(header)
+        while data := stream.read(65536):
+            digest.update(data)
+            size += len(data)
+        if (size != before[2] or before != identity(os.fstat(stream.fileno()))
+                or before != identity(os.stat(name, dir_fd=directory_fd, follow_symlinks=False))):
+            raise ValueError(f"File changed while hashing: {name}")
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def _verify_report_file(fd, name, record, *, png=False):
+    if type(record.get("missing")) is not bool:
+        raise ValueError(f"Missing artifact status for {name}")
+    if record["missing"]:
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise ValueError(f"Unexpected artifact marked missing: {name}")
+    digest = artifact_digest(name, fd, png=png)
+    if digest != {key: record.get(key) for key in ("bytes", "sha256")}:
+        raise ValueError(f"Artifact differs from its manifest: {name}")
+
+
+def _existing_report(destination, session_id, state, elf):
     try:
         report = local_json(destination, "manifest.json", 16 << 20, private=True)
-    except (AtlasError, OSError, ValueError) as error:
-        raise AtlasError("crash_report_conflict", f"Destination is not an owned crash report: {destination}") from error
-    if (report.get("path") != str(destination) or report.get("status") != "collected"
-            or report.get("session_id") != session_id or type(report.get("generation")) is not int
-            or report["generation"] != generation):
-        raise AtlasError("crash_report_conflict", f"Existing report belongs to a different session or generation: {destination}")
+        generation = state["generation"]
+        if (report.get("path") != str(destination) or report.get("status") != "collected"
+                or report.get("session_id") != session_id or type(report.get("generation")) is not int
+                or report["generation"] != generation):
+            raise ValueError("Existing report belongs to a different session or generation")
+        running = state.get("hostProcessRunning")
+        if type(running) is not bool or report["session_status"].get("hostProcessRunning") is not running:
+            raise ValueError("Existing report was collected at a different running/stopped state")
+        symbols = report["symbolization"]
+        requested_elf = str(path(elf)) if elf is not None else None
+        if symbols.get("elf") != requested_elf:
+            raise ValueError("Existing report has a different ELF request")
+        if requested_elf is not None and artifact_digest(requested_elf, private=False)["sha256"] != symbols.get("elf_sha256"):
+            raise ValueError("Requested ELF differs from the file used in the existing report")
+        with private_dir(destination) as fd:
+            frame = report["frame"]
+            if frame.get("missing") is False and frame.get("path") != str(destination / "frame.png"):
+                raise ValueError("Existing frame path differs from the report destination")
+            _verify_report_file(fd, "frame.png", frame, png=True)
+            diagnostics = report["diagnostics"]
+            names = {name for sample in _DIAGNOSTICS.values() for name in sample}
+            if set(diagnostics) != names:
+                raise ValueError("Existing diagnostics inventory differs from the expected files")
+            for name in names:
+                _verify_report_file(fd, name, diagnostics[name])
+        archive = report["logs"]
+        if not isinstance(archive, dict):
+            raise ValueError("Existing report has no log archive receipt")
+        logs.verify_archive(destination / "logs", session_id, generation, expected=archive)
+    except (AtlasError, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise AtlasError("crash_report_conflict", f"Cannot reuse crash report {destination}: {error}") from error
     return report
 
 
@@ -182,7 +249,7 @@ def crash_report(env, client, state, destination, *, elf=None):
     if type(generation) is not int:
         raise AtlasError("generation_unavailable", "Crash report requires a verified session generation")
     if os.path.lexists(destination):
-        return _existing_report(destination, client.id, generation)
+        return _existing_report(destination, client.id, state, elf)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".atlas-crash-", dir=destination.parent) as directory:
         staged = Path(directory)
@@ -192,7 +259,7 @@ def crash_report(env, client, state, destination, *, elf=None):
             logs.publish_directory(staged, destination)
         except OSError as error:
             if error.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                return _existing_report(destination, client.id, generation)
+                return _existing_report(destination, client.id, state, elf)
             raise
         return report
 
@@ -219,20 +286,22 @@ def _collect_report(env, client, state, staged, destination, elf):
                 report["frame"] = {"missing": False, **frame}
             except (AtlasError, OSError) as error:
                 report["frame"] = {"missing": True, "reason": getattr(error, "code", "unsafe_frame")}
-        for moment, prefix in (("fault", "fault-"), ("exit", "")):
-            for suffix in ("registers.txt", "scb.txt"):
-                name = prefix + suffix
+        for moment, names in _DIAGNOSTICS.items():
+            for name in names:
                 text, evidence = _read_diagnostic(fd, name, staged / name)
                 texts[moment][name] = text
                 report["diagnostics"][name] = {"moment": moment, **evidence}
     if not report["frame"]["missing"]:
-        report["frame"]["path"] = str(destination / "frame.png")
+        report["frame"].update(path=str(destination / "frame.png"),
+                               **artifact_digest(staged / "frame.png", png=True))
     report["diagnostic_source"] = source
     fault, at_exit = _registers(texts["fault"]), _registers(texts["exit"])
     report["fault_registers"], report["exit_registers"] = fault, at_exit
-    # BFARVALID describes the BFAR in the same SCB sample, including when
-    # the bit is clear. Fall back only when the fault sample is incomplete.
-    scb_sample = "fault" if all(fault[name]["value"] is not None for name in ("CFSR", "BFAR")) else "exit"
+    # BFARVALID applies to the BFAR from the same sample. An incomplete
+    # exit sample cannot replace a useful fault CFSR with no register value.
+    fault_pair = fault["CFSR"]["valid"] and fault["BFAR"]["value"] is not None
+    exit_pair = at_exit["CFSR"]["valid"] and at_exit["BFAR"]["value"] is not None
+    scb_sample = "fault" if (fault_pair or (fault["CFSR"]["valid"] and not exit_pair)) else "exit"
     scb = fault if scb_sample == "fault" else at_exit
     report["scb_sample"] = scb_sample
     report["registers"] = {name: scb[name] for name in ("CFSR", "BFAR")}

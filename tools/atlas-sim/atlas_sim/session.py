@@ -10,11 +10,12 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 
-from . import AtlasError, Deadline, local_json, open_regular, path, private_dir, reap_in_background, write_json
-from .client import Client, is_uuid, socket_info, unix_path
+from . import DIR_FLAGS, AtlasError, Deadline, local_json, open_regular, path, private_dir, reap_in_background, write_json
+from .client import MAX_MESSAGE, Client, is_uuid, socket_info, unix_path
 from .env import Environment
 from .registry import Registry, alias
 
@@ -22,6 +23,9 @@ TMP_ROOT = Path("/private/tmp")
 _CONTAINER = re.compile(r"atl-[0-9a-f]{8}")
 _DEEPEST_SOCKET = "session/m-000000000000/tmp/q66-qmp-12345678/input.sock"
 _STOPPED_PHASES = {"stopped", "committed", "archived", "retiring", "helper_exited"}
+_STAGE_INDEX = re.compile(r"\.index-[0-9a-f]{32}")
+_STAGE_DESCRIPTOR = re.compile(r"\.session\.json\.[0-9a-f]{32}")
+_PREPARED_JSON = {"bundle-identity.json", "project/profiles/catalog.json", "project/profiles/mi-band-scope.json"}
 
 
 def reserve():
@@ -215,7 +219,7 @@ class Simulator:
         session = root / "session"
         item = {"alias": name, "profile": profile, "instance_id": instance["uuid"] if instance else None,
                 "session": str(session), "container": str(root), "container_identity": identity,
-                "borrowed": False, "phase": "preparing", "environment": env.pins(),
+                "borrowed": False, "phase": "preparing", "start_requested": False, "environment": env.pins(),
                 "gdb": {"enabled": gdb, "port": gdb_port, "wait": gdb_wait},
                 "boot_overrides": {"skip_oobe": skip_oobe, "virtual_serial": virtual_serial,
                                    "virtual_address": virtual_address}}
@@ -284,6 +288,9 @@ class Simulator:
                     raise AtlasError("helper_exited", f"Runtime helper exited; see {root / 'helper.log'}")
                 deadline.pause(.05)
             control = self.client_for(item)
+            deadline.check()
+            item["start_requested"] = True
+            self.registry.save_session(item)
             state = _start(control, deadline)
             item.update(phase="starting", generation=state.get("generation"))
             self.registry.save_session(item)
@@ -317,11 +324,11 @@ class Simulator:
 
     def _clear_clean_preparation(self, item):
         if (item["borrowed"] or item["phase"] != "preparing" or item.get("transaction_id")
-                or item.get("helper_launch_requested") or item.get("helper_pid")):
+                or item.get("helper_launch_requested") or item.get("helper_pid") or item.get("start_requested")):
             return False
         try:
             self._release(item, unprepared=True)
-        except (AtlasError, OSError, ValueError):
+        except (AtlasError, OSError, ValueError, KeyError):
             return False
         self.registry.remove_session(item)
         return True
@@ -350,21 +357,29 @@ class Simulator:
         env = self.env.pinned(item["environment"])
         if self._clear_clean_preparation(item):
             return {"status": "not_started", "committed": False}
+        if item["phase"] == "preparing" and not item.get("transaction_id"):
+            raise AtlasError("unsafe_release", "Unfinished preparation has unverified files or storage; retaining the container")
         requested_frame = tail_frame or item.get("tail_frame_requested")
         if requested_frame:
             frame_target = logs.destination_path(requested_frame)
             if frame_target.resolve().is_relative_to(Path(item.get("container") or item["session"])):
                 raise AtlasError("invalid_output", "Write the tail frame outside the owned session container", exit_code=2)
-            if str(frame_target) != item.get("tail_frame_requested") or not frame_target.is_file():
+            if str(frame_target) != item.get("tail_frame_requested"):
                 item.pop("tail_frame", None)
             item["tail_frame_requested"] = str(frame_target)
         archives = item.setdefault("archives", {})
         if item.get("logs_requested"):
             archives.setdefault(str(logs.destination_path(item["logs_requested"])), None)
-        if export_logs:
+        destination = logs.destination_path(export_logs) if export_logs else None
+        if requested_frame:
+            destinations = [Path(name) for name in archives]
+            if destination is not None:
+                destinations.append(destination)
+            for archive in destinations:
+                self._check_output_overlap(frame_target, archive)
+        if destination is not None:
             if self._known_unstarted(item) or item.get("never_started"):
                 raise AtlasError("archive_unavailable", "No run generation exists to archive")
-            destination = logs.destination_path(export_logs)
             protected = Path(item.get("container") or item["session"])
             if destination.resolve().is_relative_to(protected):
                 raise AtlasError("invalid_output", "Export outside the owned session container", exit_code=2)
@@ -372,6 +387,7 @@ class Simulator:
                 generation = item.get("stopped", {}).get("generation", item.get("generation"))
                 logs.verify_archive(destination, item["id"], generation, final=True, deadline=deadline)
             archives.setdefault(str(destination), None)
+        self._verify_tail_frame(item)
         item["commit_requested"] = item.get("commit_requested", False) or commit
         # The stop itself can succeed while its response is lost. Checkpoint
         # every requested external artifact and the commit intent first.
@@ -391,17 +407,19 @@ class Simulator:
                 else:
                     client = self.client_for(item)
                     if item.get("tail_frame_requested") and not item.get("tail_frame") and not item.get("stop_requested"):
-                        item["tail_frame"] = vision.capture(env, client, item["tail_frame_requested"])
+                        capture = vision.capture(env, client, item["tail_frame_requested"])
+                        self._record_tail_frame(item, capture)
                         self.registry.save_session(item)
                     self._stop(item, client, deadline)
                 self.registry.save_session(item)
             if item.get("tail_frame_requested") and not item.get("tail_frame"):
                 try:
-                    item["tail_frame"] = debug.capture_retained_frame(
+                    capture = debug.capture_retained_frame(
                         env, self.client_for(item), item["stopped"], item["tail_frame_requested"])
                 except (AtlasError, OSError) as error:
                     raise AtlasError("tail_frame_unavailable", f"Cannot obtain the requested final frame: {error}",
                                      reason=getattr(error, "code", "frame_io")) from error
+                self._record_tail_frame(item, capture)
                 self.registry.save_session(item)
             transaction = item.get("transaction_id")
             if discard:
@@ -449,6 +467,7 @@ class Simulator:
             for destination, receipt in archives.items():
                 logs.verify_archive(destination, item["id"], item["stopped"].get("generation"),
                                     final=True, expected=receipt, deadline=deadline)
+            self._verify_tail_frame(item)
             self._release(item)
             self.registry.remove_session(item, phase="released")
             rolled_back = item.get("rollback_accepted", False)
@@ -470,6 +489,37 @@ class Simulator:
                 details.update(hostProcessRunning=False, cleanup="reaped")
             raise AtlasError(code, str(error), exit_code=getattr(error, "exit_code", 1), **details) from error
 
+    @staticmethod
+    def _check_output_overlap(frame, archive):
+        for frame_path in (frame, frame.resolve()):
+            for archive_path in (archive, archive.resolve()):
+                if frame_path.is_relative_to(archive_path) or archive_path.is_relative_to(frame_path):
+                    raise AtlasError("output_conflict", f"Tail frame and log archive paths overlap: {frame} and {archive}",
+                                     exit_code=2)
+
+    @staticmethod
+    def _tail_frame_sha256(target):
+        from .debug import artifact_digest
+
+        try:
+            return artifact_digest(target, png=True, private=False)["sha256"]
+        except (AtlasError, OSError, ValueError) as error:
+            raise AtlasError("tail_frame_conflict", f"Cannot verify the tail frame PNG at {target}: {error}") from error
+
+    def _record_tail_frame(self, item, capture):
+        target = item["tail_frame_requested"]
+        if capture.get("path") != target:
+            raise AtlasError("tail_frame_conflict", "Captured frame path differs from the requested output")
+        item["tail_frame"] = {**capture, "png_sha256": self._tail_frame_sha256(target)}
+
+    def _verify_tail_frame(self, item):
+        receipt = item.get("tail_frame")
+        if receipt is None:
+            return
+        target = item.get("tail_frame_requested")
+        if target is None or receipt.get("path") != target or receipt.get("png_sha256") != self._tail_frame_sha256(target):
+            raise AtlasError("tail_frame_conflict", f"Tail frame differs from its recorded PNG receipt: {target}")
+
     def _stop(self, item, client, deadline):
         def reaped(state):
             return state.get("hostProcessRunning") is False and state.get("cleanup") == "reaped"
@@ -490,13 +540,26 @@ class Simulator:
                    for name in os.listdir(session_fd))
 
     def _known_unstarted(self, item):
-        if (item["phase"] not in {"prepared", "preparing"} or item.get("helper_pid")
-                or (item.get("helper_launch_requested") and item.get("helper_launch_failed") is not True)):
+        if item.get("start_requested") or item["phase"] not in {"prepared", "preparing", "serving"}:
+            return False
+        pid = item.get("helper_pid")
+        if pid is not None:
+            # Older "serving" records may already have sent start without
+            # recording intent. Only an explicit false proves no dispatch.
+            if item.get("start_requested") is not False or type(pid) is not int or pid <= 1:
+                return False
+        elif item.get("helper_launch_requested") and item.get("helper_launch_failed") is not True:
             return False
         try:
             root = self._container_root(item)
-            with self._container_lease(root, item) as session_fd:
-                return not self._has_run(session_fd)
+            with self._container_lease(root, item) as (_, session_fd):
+                if self._has_run(session_fd):
+                    return False
+                if pid is None:
+                    return True
+                current = process_identity(pid)
+                token = item.get("helper_identity")
+                return current is None or (token is not None and current != token)
         except (AtlasError, OSError, KeyError):
             return False
 
@@ -531,22 +594,27 @@ class Simulator:
                 if not self._control_socket_idle(root, fd):
                     return None
             client = self.client_for(item)
-            binding = local_json(root, "instance-storage.json", private=True)
-            plan = local_json(root, "backend-plan.json", 16 << 20, private=True)
-            if (not item.get("transaction_id") or binding.get("transactionID") != item["transaction_id"]
-                    or binding.get("instanceID") != item["instance_id"] or binding.get("sessionRoot") != item["session"]
-                    or binding.get("libraryRoot") != str(env.library)
-                    or plan.get("approvalDigest") != client.descriptor.get("approvalDigest")
-                    or plan.get("identity", {}).get("instanceStorage") != binding
-                    or plan.get("approvalDigest") != env.module("minative")._digest(plan["identity"])):
-                raise ValueError("Runtime plan no longer matches the owned transaction")
-            completed = env.module("developer_storage").read_completion(root, plan, binding)
+            run = self._verified_completion_run(item, env, client)
             state = {"hostProcessRunning": False, "cleanup": "reaped", "generation": item.get("generation"),
-                     "runRoot": str(root / completed["run"]), "host_completion_verified": True}
+                     "runRoot": str(run)}
             with logs.run_directory(client, state):
                 return state
         except (AtlasError, OSError, ValueError, KeyError, TypeError) as error:
             raise AtlasError("stop_unverified", "Cannot verify reaped host processes without the helper") from error
+
+    def _verified_completion_run(self, item, env, client):
+        root = Path(item["session"])
+        binding = local_json(root, "instance-storage.json", private=True)
+        plan = local_json(root, "backend-plan.json", 16 << 20, private=True)
+        if (not item.get("transaction_id") or binding.get("transactionID") != item["transaction_id"]
+                or binding.get("instanceID") != item["instance_id"] or binding.get("sessionRoot") != item["session"]
+                or binding.get("libraryRoot") != str(env.library)
+                or plan.get("approvalDigest") != client.descriptor.get("approvalDigest")
+                or plan.get("identity", {}).get("instanceStorage") != binding
+                or plan.get("approvalDigest") != env.module("minative")._digest(plan["identity"])):
+            raise ValueError("Runtime plan no longer matches the owned transaction")
+        completed = env.module("developer_storage").read_completion(root, plan, binding)
+        return root / completed["run"]
 
     def _rollback_receipt(self, item, env):
         session = Path(item["session"])
@@ -614,15 +682,128 @@ class Simulator:
                 info, live = os.fstat(session_fd), session.lstat()
                 if (info.st_dev, info.st_ino) != (live.st_dev, live.st_ino):
                     raise AtlasError("unsafe_release", "Session identity changed while acquiring its lease")
-            yield session_fd
+            yield fd, session_fd
 
-    def _verify_partial_preparation(self, root, item, session_fd):
+    @staticmethod
+    def _verify_stage_file(fd, name, limit, *, executable=False):
+        with os.fdopen(open_regular(name, fd), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            modes = (0o600, 0o700) if executable else (0o600,)
+            if stat.S_IMODE(info.st_mode) not in modes or info.st_size > limit:
+                raise AtlasError("unsafe_release", f"Unverified preparation file: {name}")
+
+    @staticmethod
+    def _verify_staged_descriptor(fd, name, item):
+        with os.fdopen(open_regular(name, fd, private=True), "rb") as stream:
+            data = stream.read(MAX_MESSAGE + 1)
+        if len(data) <= MAX_MESSAGE and b'"instanceStorage"' not in data:
+            try:
+                descriptor = json.loads(data)
+            except json.JSONDecodeError:
+                prefix = b'{\n  "version": 1,\n  "id": "'
+                if prefix.startswith(data) or data.startswith(prefix):
+                    return  # Runtime's atomic write may have been interrupted.
+            else:
+                if (isinstance(descriptor, dict) and type(descriptor.get("version")) is int
+                        and descriptor["version"] == 1 and is_uuid(descriptor.get("id"))
+                        and item.get("id") in (None, descriptor["id"])
+                        and descriptor.get("directory") == item["session"]
+                        and descriptor.get("socket") == "control.sock"
+                        and descriptor.get("framebuffer") == "frame.raw"
+                        and "instanceStorage" not in descriptor):
+                    return
+        raise AtlasError("unsafe_release", f"Unverified staged session descriptor: {name}")
+
+    def _verify_prepared_tree(self, prepared, item):
+        with private_dir(prepared) as root_fd:
+            if not os.listdir(root_fd):
+                return
+            env = self.env.pinned(item["environment"])
+            engine = env.module("bundled_runtime")._manifest(env.engine)
+            files = {name: (entry["bytes"], entry["executable"]) for name, entry in engine["files"].items()
+                     if name.startswith(("project/", "lib/"))}
+            files.update({name: (16 << 20, False) for name in _PREPARED_JSON})
+            directories = {str(parent) for name in files for parent in Path(name).parents}
+            directories.update(("project/assets", "project/assets/devices"))
+            generated_dirs = {str(Path(name).parent) for name in _PREPARED_JSON}
+
+            def visit(fd, relative):
+                for name in os.listdir(fd):
+                    child = relative / name
+                    key = str(child)
+                    if key in directories:
+                        # Runtime creates intermediate parents with the current
+                        # umask under the already private prepared directory.
+                        child_fd = os.open(name, DIR_FLAGS, dir_fd=fd)
+                        try:
+                            if os.fstat(child_fd).st_uid != os.getuid():
+                                raise AtlasError("unsafe_release", f"Unexpected prepared directory owner: {child}")
+                            visit(child_fd, child)
+                        finally:
+                            os.close(child_fd)
+                    elif key in files:
+                        limit, executable = files[key]
+                        self._verify_stage_file(fd, name, limit, executable=executable)
+                    elif str(relative) in generated_dirs and _STAGE_INDEX.fullmatch(name):
+                        self._verify_stage_file(fd, name, 16 << 20)
+                    else:
+                        raise AtlasError("unsafe_release", f"Unexpected prepared entry: {child}")
+
+            visit(root_fd, Path("."))
+
+    def _verify_preparation_layout(self, root, item, root_fd, session_fd):
+        # No unknown file is admitted by allowing a directory at its parent.
+        entries = os.listdir(root_fd)
+        for name in entries:
+            if name == "session" and session_fd is not None:
+                continue
+            if name == "prepared":
+                self._verify_prepared_tree(root / name, item)
+            elif name in (".reservation.json", ".reservation.claim", ".atlas-owner.json") or _STAGE_INDEX.fullmatch(name):
+                self._verify_stage_file(root_fd, name, 4096)
+            else:
+                raise AtlasError("unsafe_release", f"Unexpected entry in unfinished container: {name}")
+        reservation = local_json(root, ".reservation.json", 4096, private=True)
+        nonce = reservation.get("nonce")
+        if (set(reservation) != {"version", "nonce", "device", "inode"} or type(reservation["version"]) is not int
+                or reservation["version"] != 1 or [reservation["device"], reservation["inode"]] != item["container_identity"]
+                or not isinstance(nonce, str) or re.fullmatch(r"[0-9a-f]{32}", nonce) is None):
+            raise AtlasError("unsafe_release", "Reservation does not identify the unfinished container")
+        # These two atomic publications can be interrupted mid-write.
+        expected = {
+            ".reservation.claim": reservation,
+            **{name: {"libraryRoot": item.get("environment", {}).get("library"), "instanceID": item.get("instance_id")}
+               for name in entries if _STAGE_INDEX.fullmatch(name)},
+        }
+        for name, record in expected.items():
+            if name in entries:
+                with os.fdopen(open_regular(name, root_fd, private=True), "rb") as stream:
+                    written = stream.read(4097)
+                complete = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
+                if not complete.startswith(written):
+                    raise AtlasError("unsafe_release", f"Preparation record differs from the owned container: {name}")
+        if session_fd is None:
+            return
+        entries = os.listdir(session_fd)
+        for name in entries:
+            if name == "session.json":
+                self._verify_stage_file(session_fd, name, MAX_MESSAGE)
+            elif _STAGE_DESCRIPTOR.fullmatch(name):
+                self._verify_staged_descriptor(session_fd, name, item)
+            else:
+                raise AtlasError("unsafe_release", f"Unexpected entry in unfinished session: {name}")
+        if "session.json" in entries:
+            descriptor = Client(item["session"], expected_id=item.get("id")).descriptor
+            if "instanceStorage" in descriptor:
+                raise AtlasError("unsafe_release", "Unfinished descriptor references prepared storage")
+        elif item.get("id"):
+            raise AtlasError("unsafe_release", "Registered session descriptor is missing")
+
+    def _verify_partial_preparation(self, root, item, root_fd, session_fd):
         """Check the exact container under Runtime-compatible exclusive leases."""
         session = Path(item["session"])
-        if session_fd is not None:
-            if self._has_run(session_fd) or "instance-storage.json" in os.listdir(session_fd):
-                raise AtlasError("unsafe_release", "Preparation has run or owns a prepared storage binding")
-            Client(session, expected_id=item.get("id"))
+        if root_fd is not None:
+            self._verify_preparation_layout(root, item, root_fd, session_fd)
         library = item.get("environment", {}).get("library")
         instance_id = item.get("instance_id")
         try:
@@ -655,16 +836,23 @@ class Simulator:
             raise AtlasError("unsafe_release", "This platform cannot safely remove a session directory")
         if not os.path.lexists(root):
             if unprepared:
-                self._verify_partial_preparation(root, item, None)
+                self._verify_partial_preparation(root, item, None, None)
             return  # Release succeeded before the registry update.
-        with self._container_lease(root, item, allow_missing_session=unprepared) as session_fd:
+        with self._container_lease(root, item, allow_missing_session=unprepared) as (root_fd, session_fd):
             if unprepared:
-                self._verify_partial_preparation(root, item, session_fd)
+                self._verify_partial_preparation(root, item, root_fd, session_fd)
             session = Path(item["session"])
             if os.path.lexists(session / "control.sock"):
-                if (not item.get("stopped", {}).get("host_completion_verified")
-                        or not self._control_socket_idle(session, session_fd)):
-                    raise AtlasError("unsafe_release", "Helper socket is still present; retaining the session")
+                try:
+                    if not self._control_socket_idle(session, session_fd):
+                        raise ValueError("Helper socket still has a listener")
+                    env = self.env.pinned(item["environment"])
+                    completed_run = self._verified_completion_run(item, env, self.client_for(item))
+                    observed_run = item.get("stopped", {}).get("runRoot")
+                    if observed_run is not None and observed_run != str(completed_run):
+                        raise ValueError("Host completion differs from the stopped run")
+                except (AtlasError, OSError, ValueError, KeyError, TypeError) as error:
+                    raise AtlasError("unsafe_release", f"Cannot release the remaining helper socket: {error}") from error
             if sys.version_info >= (3, 11):
                 parent = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
