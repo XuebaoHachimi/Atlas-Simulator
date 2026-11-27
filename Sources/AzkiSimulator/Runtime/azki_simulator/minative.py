@@ -986,6 +986,10 @@ def revalidate_plan(plan):
     identity, spec = plan["identity"], plan["spec"]
     if identity.get("project") != spec.get("project") or identity["profile"]["id"] != plan["profileID"]:
         raise MError("invalid_plan", "Launch paths/profile differ")
+    if "debugger" in identity:
+        plan_debugger(plan)
+        if _digest(identity) != plan.get("approvalDigest"):
+            raise MError("invalid_plan", "Debugger configuration differs from the approved identity")
     if spec.get("engine_root"):
         from .bundled_runtime import _manifest
         _manifest(spec["engine_root"])  # Structure, bounds and paths only.
@@ -1028,6 +1032,20 @@ def with_instance_storage(plan, binding):
     result["spec"]["instance_storage"] = binding
     result["approvalDigest"] = _digest(result["identity"])
     return result
+
+
+def plan_debugger(plan):
+    from .minative_launch import debugger_options
+    identity = plan["identity"]
+    if "debugger" not in identity:
+        return None
+    config = identity["debugger"]
+    if type(config) is not dict or set(config) != {"port", "waitForAttach"}:
+        raise MError("invalid_plan", "Invalid debugger configuration in the launch plan")
+    profile = identity["profile"]
+    return debugger_options(plan["profileID"], enabled=True, port=config["port"],
+                            wait=config["waitForAttach"], model=profile["model"],
+                            chip=profile.get("ap", {}).get("chip"))
 
 
 def _inside_private(path, root, *, directory=False):
@@ -1146,6 +1164,7 @@ class MinativeAdapter:
         if type(seconds) is not int or not 0 <= seconds <= MAX_RUN_SECONDS:
             raise MError("invalid_duration", "Duration must be integer 0 (unlimited) or 1…%d seconds" % MAX_RUN_SECONDS)
         self.plan = _decode(_canonical(plan))
+        self.debugger = plan_debugger(self.plan)
         self.root = _path(root)
         fd = _directory_fd(self.root, private=True)
         os.close(fd)
@@ -1155,6 +1174,10 @@ class MinativeAdapter:
                 raise MError("invalid_isolation", "Native broker cannot be mixed with direct launch or fixture modes")
             from .native_broker import NativeBrokerSession
             self.native_broker = NativeBrokerSession(self.root, self.plan, seconds)
+            native_debugger = self.native_broker.config.get("debugger")
+            if self.debugger is not None and self.debugger != native_debugger:
+                raise MError("native_broker_mismatch", "Native broker debugger differs from the approved plan")
+            self.debugger = native_debugger
         self.run = self.native_broker.run if self.native_broker else self.root / ("m-" + uuid.uuid4().hex[:12])
         self.runner_metadata = self.run / "runner-process.json"
         self.approved_digest, self.seconds = approved_digest, seconds
@@ -1182,6 +1205,7 @@ class MinativeAdapter:
         return self.run
 
     def launch_spec(self):
+        from .minative_launch import debugger_arguments
         spec = self.plan["spec"]
         # Inherit no PYTHONPATH/PYTHONHOME/DYLD or service-discovery variables.
         env = {"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8",
@@ -1200,6 +1224,7 @@ class MinativeAdapter:
             command += ['--bluetooth-mode', 'esp32', '--esp32-ready-file',
                         self.plan['identity']['physicalBluetooth']['readyFile']]
         command += ["--skip-oobe" if self.plan.get("skipOOBE", True) else "--no-skip-oobe"]
+        command += debugger_arguments(self.debugger)
         return {"command": command,
                 "env": env, "cwd": spec["project"], "runnerMetadata": str(self.runner_metadata),
                 "runDirectory": str(self.run), "maxWallSeconds": self.seconds + 15 if self.seconds else 0}
@@ -1213,13 +1238,13 @@ class MinativeAdapter:
             if self.native_broker is None and (not self.isolation_verified or (not self.execution_prefix and not self.fixture_only)):
                 raise MError("isolation_unavailable", "A trusted local sandbox supervisor is required")
             revalidate_plan(self.plan)
+            from .maintenance import ATL_CONTAINER, validate_run_socket_paths
+            validate_run_socket_paths(self.run, nested_peer=bool(ATL_CONTAINER.fullmatch(self.root.parent.name)))
             if self.native_broker is None:
                 self.run.mkdir(mode=0o700)
                 (self.run / "tmp").mkdir(mode=0o700)
             else:
                 self.native_broker.check()
-            if len(os.fsencode(self.run / "tmp/q66-qmp-12345678/input.sock")) > 103:
-                raise MError("unsafe_session", "Run path is too long for bounded Unix sockets")
             try:
                 if self.native_broker is not None:
                     self.process = self.native_broker.launch()
@@ -1254,6 +1279,13 @@ class MinativeAdapter:
     def _read_control(self):
         value = _json(self.run / "control.json", private=True)
         _validate_control_schema(value, self.plan)
+        endpoint = value.get("gdb")
+        if self.debugger is not None:
+            if (endpoint is None or endpoint["waitForAttach"] != self.debugger["waitForAttach"]
+                    or (self.debugger["port"] and endpoint["port"] != self.debugger["port"])):
+                raise MError("unsafe_control", "Runner debugger endpoint differs from the approved options")
+        elif endpoint is not None:
+            raise MError("unsafe_control", "Runner published an unapproved debugger endpoint")
         if value["pid"] < 2 or os.getpgid(value["pid"]) != self.process.pid:
             raise MError("peer_identity", "Core process does not belong to this session group")
         frame = _inside_private(value["framebuffer"], self.run)

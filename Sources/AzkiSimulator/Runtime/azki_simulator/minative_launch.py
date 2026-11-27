@@ -29,6 +29,29 @@ CPU_FACTOR = 8
 STOP_GRACE_SECONDS = 8
 
 
+def debugger_options(profile, *, enabled=False, port=0, wait=False, model=None, chip=None):
+    """Normalize the opt-in debugger for both headless and native launchers."""
+    if type(port) is not int or not 0 <= port <= 65535:
+        raise ValueError("--gdb-port 必须在 0…65535 范围内")
+    if type(enabled) is not bool or type(wait) is not bool:
+        raise ValueError("GDB 启用和等待选项必须是布尔值")
+    if not enabled:
+        if wait or port:
+            raise ValueError("--gdb-wait 和非零 --gdb-port 需要同时启用 --gdb")
+        return None
+    if (profile in ("azki-marconi-probe", "miwear.watch.o62m") or profile.startswith("miwear.watch.o62m@")
+            or model == "miwear.watch.o62m" or chip == "xring"):
+        raise ValueError("XRing / azki-marconi-probe 不支持 GDB 调试")
+    return {"port": port, "waitForAttach": wait}
+
+
+def debugger_arguments(debugger):
+    if debugger is None:
+        return []
+    # Both bundled runners use the optional integer argument to --gdb.
+    return ["--gdb", str(debugger["port"])] + (["--gdb-wait"] if debugger["waitForAttach"] else [])
+
+
 def publish_metadata(path, child_pid):
     path = Path(path)
     temporary = path.with_name(".runner-process-" + str(os.getpid()))
@@ -92,18 +115,17 @@ def native_invocation(arguments):
     """Only the native parent constructs these eight fixed positional values."""
     # Optional user-requested debugger, appended last by the native parent:
     # --gdb PORT [--gdb-wait]. PORT 0 lets QEMU pick a free loopback port.
-    debugger = []
+    debugger_port = None
     verbose_logs = False
     if arguments and arguments[-1] == "--verbose-logs":
         verbose_logs = True; arguments = arguments[:-1]
-    if arguments and arguments[-1] == "--gdb-wait":
-        debugger, arguments = ["--gdb-wait"], arguments[:-1]
+    debugger_wait = bool(arguments and arguments[-1] == "--gdb-wait")
+    if debugger_wait:
+        arguments = arguments[:-1]
     if len(arguments) >= 2 and arguments[-2] == "--gdb":
-        if re.fullmatch(r"0|[1-9][0-9]{0,4}", arguments[-1]) is None or int(arguments[-1]) > 65535:
+        if re.fullmatch(r"0|[1-9][0-9]{0,4}", arguments[-1]) is None:
             raise ValueError("Invalid native debugger port")
-        debugger, arguments = ["--gdb", arguments[-1]] + debugger, arguments[:-2]
-    elif debugger:
-        raise ValueError("Debugger wait requires a debugger port")
+        debugger_port, arguments = int(arguments[-1]), arguments[:-2]
     oobe = arguments[-1:] if arguments and arguments[-1] in ("--skip-oobe", "--no-skip-oobe") else []
     if oobe:
         arguments = arguments[:-1]
@@ -133,6 +155,8 @@ def native_invocation(arguments):
             or metadata != run / "runner-process.json"
             or project != run.parent.parent / "prepared/project"):
         raise ValueError("Native guest paths or fixed profile differ")
+    debugger = debugger_options(profile, enabled=debugger_port is not None,
+                                port=debugger_port or 0, wait=debugger_wait)
     # All foreign code starts below the one native-installed G sandbox. These
     # fixed paths are additionally verified/pinned by the native parent.
     command = [str(engine / "python/bin/python3.12"), "-I", "-S", "-B", str(engine / "bootstrap.py"),
@@ -179,7 +203,8 @@ def native_invocation(arguments):
         if len(core_arguments) < 16 or settings[1] != str(run.parent / "instance-data/instance-settings.json"):
             raise ValueError("Native instance settings differ from the private session file")
         command += settings
-    return duration, metadata, parent, command + physical + oobe + debugger + (["--verbose-logs"] if verbose_logs else [])
+    return (duration, metadata, parent,
+            command + physical + oobe + debugger_arguments(debugger) + (["--verbose-logs"] if verbose_logs else []))
 
 
 def await_native_go(parent, stopped, *, descriptor=0, timeout=2):

@@ -858,7 +858,16 @@ class SessionBridge:
                     withdraw(advertisement)
 
 
-def request(root: Path, command: str, arguments: dict | None = None):
+def request(root: Path, command: str, arguments: dict | None = None, timeout=None):
+    if timeout is None:
+        timeout = 20 if command in ("start", "stop") else 10
+        if (command.startswith("guest-") or command == "external-open") and isinstance(arguments, dict):
+            guest_timeout = arguments.get("connectionTimeoutSeconds")
+            # Leave invalid arguments to the server's existing validation.
+            if type(guest_timeout) is int and 1 <= guest_timeout <= 300:
+                timeout = max(timeout, guest_timeout + 15)
+    elif type(timeout) not in (int, float) or not 0 < timeout <= 360:
+        raise BridgeError("invalid_timeout", "Timeout must be greater than 0 and at most 360 seconds")
     root = private_root(root)
     descriptor = json.loads(regular_bytes(root / "session.json", MAX_MESSAGE))
     message = {"version": 1, "id": descriptor["id"], "command": command, "arguments": arguments or {}}
@@ -869,7 +878,7 @@ def request(root: Path, command: str, arguments: dict | None = None):
         connection.settimeout(10)
         connection.connect(str(root / "control.sock"))
         connection.sendall(payload)
-        line = receive_line(connection, seconds=20 if command in ("start", "stop") else 10)
+        line = receive_line(connection, seconds=timeout)
         if len(line) > MAX_MESSAGE or not line.endswith(b"\n"):
             raise BridgeError("invalid_response", "Invalid bridge response")
         return json.loads(line)

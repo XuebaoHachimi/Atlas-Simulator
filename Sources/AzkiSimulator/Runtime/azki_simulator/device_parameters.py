@@ -198,7 +198,8 @@ def describe(library, instance, item, call=None):
     for id, label, kind, value, reason in (
         ("connection.virtualPeer", "本实例虚拟连接", "boolean", status.get("guestConnectSupported"), "由精确核心和固件能力决定；配对/安装使用专用连接接口"),
         ("connection.externalBluetooth", "对外蓝牙广播", "boolean", None, "仅原生应用的 CoreBluetooth 权限宿主可管理广播；后台开发会话未提供此能力"),
-        ("debugger.enabled", "GDB 调试服务", "boolean", bool(status.get("debugger")), "由原生应用启动权限管理；后台开发入口未提供启用/端口/等待设置"),
+        ("debugger.enabled", "GDB 调试服务", "boolean", bool(status.get("debugger")),
+         "启动前启用。无头开发会话可用 prepare-bundled --gdb，并选用 --gdb-port 或 --gdb-wait；仅监听本机回环地址"),
         ("connection.timeout", "原生应用连接超时", "integer", None, "原生应用宿主偏好；SDK 安装请求使用独立 timeout 参数，不读取或修改原生偏好")):
         add(id, label, kind, value, "连接与调试", readonly=True, reason=reason, valueSource="runtime" if value is not None else "not-exposed")
     return {"schema_version": 1, "instance": instance, "model": model, "running": running, "parameters": rows,

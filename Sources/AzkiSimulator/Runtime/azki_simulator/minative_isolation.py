@@ -96,6 +96,11 @@ def execution_prefix(adapter):
         + "".join("(allow file-read* file-write* (subpath " + quote(path) + "))" for path in writable) +
         "(allow network-bind network-inbound network-outbound (local unix-socket (subpath " + quote(run) + ")))"
     )
+    if adapter.debugger is not None:
+        port = adapter.debugger["port"] or "*"
+        # Seatbelt's loopback address literal is "localhost". The runner
+        # additionally fixes its actual listener address to IPv4 127.0.0.1.
+        profile += f'(allow network-bind network-inbound (local tcp "localhost:{port}"))'
     # Caller constructs this locally after inspecting/approving the whole plan.
     # No remote request supplies commands, env vars, profiles or file allowlists.
     # Keep a potentially large exact file allowlist out of Darwin's argv limit.

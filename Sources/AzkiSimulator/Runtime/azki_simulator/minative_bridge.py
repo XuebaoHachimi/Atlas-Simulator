@@ -5,13 +5,14 @@ only through the runner's Unix input socket; its QMP connection is never shared.
 """
 import os
 from pathlib import Path
+import re
 import threading
 import uuid
 
 from . import APPLICATION_VERSION, PROTOCOL_VERSION
 from .bridge import (BridgeError, CAPABILITIES, SessionBridge, atomic_json,
                      create_session, validate_frame)
-from .minative import MAX_RUN_SECONDS, MError, MinativeAdapter, _json, revalidate_plan
+from .minative import MAX_RUN_SECONDS, MError, MinativeAdapter, _digest, _directory_fd, _json, plan_debugger
 from .adc_commands import supports_adc, get_raw, set_raw
 from .live_commands import live_get, live_set
 from .device_buttons import supports_buttons
@@ -20,6 +21,9 @@ from .virtual_peer import COMMANDS as GUEST_COMMANDS, supports_peer
 
 def create_minative_session(root, plan, *, instance_id=None, library_root=None,
                             virtual_key_file=None, virtual_key_sha256=None, virtual_serial=None, virtual_address=None, skip_oobe=True, bluetooth_mode="virtual", esp32_ready_file=None):
+    debugger = plan_debugger(plan)
+    if debugger is not None and _digest(plan["identity"]) != plan.get("approvalDigest"):
+        raise MError("invalid_plan", "Debugger configuration differs from the approved identity")
     descriptor = create_session(root)
     root = Path(descriptor["directory"])
     if bluetooth_mode == 'esp32' and instance_id is None:
@@ -36,6 +40,8 @@ def create_minative_session(root, plan, *, instance_id=None, library_root=None,
             plan = with_instance_storage(plan, storage)
     plan = {**plan, "skipOOBE": bool(skip_oobe)}
     descriptor["skipOOBE"] = bool(skip_oobe)
+    if debugger is not None:
+        descriptor["debugger"] = debugger
     descriptor.update(backend="minative", profileID=plan["profileID"],
                       width=plan["width"], height=plan["height"],
                       approvalDigest=plan["approvalDigest"], backendPlan="backend-plan.json")
@@ -56,12 +62,29 @@ class MinativeSessionBridge(SessionBridge):
         self.plan = _json(self.root / "backend-plan.json", private=True)
         if (self.plan.get("approvalDigest") != self.session.get("approvalDigest") or
                 self.plan.get("profileID") != self.session.get("profileID") or
+                plan_debugger(self.plan) != self.session.get("debugger") or
                 (self.plan.get("width"), self.plan.get("height")) != (self.width, self.height)):
             raise BridgeError("unsafe_session", "Backend plan differs from session identity")
         self.approved_digest = approved_digest
         self.adapter = None
         self._frames_stop = threading.Event()
         self._frames_worker = None
+
+    def _verified_run_root(self):
+        candidates = [Path(self.run_root)] if self.run_root else self.root.glob("m-*")
+        verified = []
+        for path in candidates:
+            if path.parent != self.root or not re.fullmatch(r"m-[0-9a-f]{12}", path.name):
+                continue
+            try:
+                fd = _directory_fd(path, private=True)
+                try:
+                    verified.append((os.fstat(fd).st_mtime_ns, str(path)))
+                finally:
+                    os.close(fd)
+            except (OSError, ValueError):
+                continue
+        return max(verified)[1] if verified else None
 
     def status(self):
         details = self.adapter.status() if self.adapter else {}
@@ -77,6 +100,7 @@ class MinativeSessionBridge(SessionBridge):
                 "lastExit": details.get("lastExit"), "error": self.last_error or details.get("error"),
                 "stopReason": details.get("reason"), "failureDetail": details.get("detail"),
                 "cleanup": details.get("cleanup"),
+                "runRoot": self._verified_run_root(),
                 "debugger": details.get("debugger") if running else None,
                 "executionApproved": self.approved_digest == self.plan["approvalDigest"],
                 "approvalDigest": self.plan["approvalDigest"], "maxRuntimeSeconds": self.max_runtime,

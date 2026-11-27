@@ -27,9 +27,9 @@ import shutil
 import stat
 import uuid
 
-from .instance_storage import (InstanceStorage, MAX_REVISIONS, _clone_file, _erased_sample_ok,
+from .instance_storage import (InstanceStorage, MAX_REVISIONS, SNAPSHOT_NAME, _clone_file, _erased_sample_ok,
                                _sync_dir, erased_sha256, erased_template, clonefile_supported)
-from .maintenance import (REVISION, _committed, _head_name, _read_json, cleanup_sessions,
+from .maintenance import (ATL_CONTAINER, REVISION, _committed, _head_name, _read_json, atlas_owner, cleanup_sessions,
                           remove_tree, reset_instance)
 
 DEFAULT_KEEP = 4
@@ -222,7 +222,7 @@ def _trusted_digest(path, manifest_path, expected, size):
     return actual if actual == expected else None
 
 
-def _sessions(tmp_root, owned_ids):
+def _sessions(tmp_root, library_root, owned_ids):
     """Map instance id -> [{path, bytes, state, instanceID}] for stopped copies."""
     result = {identifier: [] for identifier in owned_ids}
     try:
@@ -231,7 +231,8 @@ def _sessions(tmp_root, owned_ids):
         return result
     from .maintenance import session_state
     for name in names:
-        if not name.startswith(SESSION_PREFIXES) or "/" in name:
+        atlas = ATL_CONTAINER.fullmatch(name) is not None
+        if not atlas and not name.startswith(SESSION_PREFIXES):
             continue
         path = Path(tmp_root) / name
         try:
@@ -241,8 +242,10 @@ def _sessions(tmp_root, owned_ids):
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             continue
         session = path / "session"
-        binding = _read_json(session / "instance-storage.json")
+        binding = atlas_owner(path) if atlas else _read_json(session / "instance-storage.json")
         if not isinstance(binding, dict):
+            continue
+        if atlas and binding["libraryRoot"] != str(library_root):
             continue
         identifier = binding.get("instanceID")
         if identifier not in result:
@@ -259,11 +262,21 @@ def _instance_report(library_root, identifier, folder, sessions_for_id):
     model = None
     entry = {"id": identifier, "model": None, "bytes": 0, "revisionBytes": 0,
              "revisionCount": 0, "committedCount": 0, "head": None,
+             "snapshotCount": 0, "snapshotBytes": 0,
              "prunable2Bytes": 0, "prunable4Bytes": 0, "duplicateBytes": 0,
              "erasedBytes": 0, "sessionsBytes": 0, "sessions": sessions_for_id,
              "busy": False, "pending": False, "unsafe": False}
     total, _, newest, unsafe = _tree_size(folder)
     entry["bytes"] = total
+    snapshots = folder / "snapshots"
+    if os.path.lexists(snapshots):
+        size, _, _, bad = _tree_size(snapshots)
+        entry["snapshotBytes"] = size
+        entry["unsafe"] |= bad
+        if not bad:
+            with os.scandir(snapshots) as children:
+                entry["snapshotCount"] = sum(1 for child in children if SNAPSHOT_NAME.fullmatch(child.name)
+                                             and child.is_dir(follow_symlinks=False))
     info = _read_json(storage / "instance.json")
     if isinstance(info, dict) and isinstance(info.get("model"), str):
         model = info["model"]
@@ -312,7 +325,7 @@ def _instance_report(library_root, identifier, folder, sessions_for_id):
 def report(library_root, *, tmp_root=Path("/private/tmp")):
     root = _library(library_root)
     instances = _instances(root)
-    session_map = _sessions(Path(tmp_root), {identifier for identifier, _ in instances})
+    session_map = _sessions(Path(tmp_root), root, {identifier for identifier, _ in instances})
     entries = [_instance_report(root, identifier, folder, session_map.get(identifier, []))
                for identifier, folder in instances]
     total, _, _, unsafe = _tree_size(root)
@@ -338,6 +351,8 @@ def report(library_root, *, tmp_root=Path("/private/tmp")):
         "totalBytes": total + sessions_bytes,
         "libraryBytes": total,
         "sessionsBytes": sessions_bytes,
+        "snapshotBytes": sum(entry["snapshotBytes"] for entry in entries),
+        "snapshotCount": sum(entry["snapshotCount"] for entry in entries),
         "freeBytes": usage.free, "volumeBytes": usage.total,
         "unsafe": unsafe or any(entry["unsafe"] for entry in entries),
         "categories": [
@@ -400,6 +415,8 @@ def _maintain_instance(root, identifier, storage, *, keep, prune, dedupe, dry_ru
                 stats["skipped"].append({"instanceID": identifier, "reason": "no-committed-head"})
                 return
             head_name = head[0].name
+        # Named snapshots live outside storage/revisions and never enter the
+        # retention or APFS deduplication candidate set.
         names = _revision_names(storage)
         chain = _chain(storage)
         pending = _read_json(storage / "pending.json") or {}
@@ -496,9 +513,11 @@ def maintain(library_root, *, keep=DEFAULT_KEEP, prune=True, dedupe=True,
         usage = shutil.disk_usage(root)
     except OSError:
         usage = shutil._ntuple_diskusage(0, 0, 0)
-    session_map = _sessions(Path(tmp_root), {identifier for identifier, _ in candidates})
-    stopped_session_bytes = sum(item["bytes"] for items in session_map.values()
-                                for item in items if item["state"] != "running")
+    session_map = _sessions(Path(tmp_root), root, {identifier for identifier, _ in candidates})
+    stopped_sessions = [item for items in session_map.values() for item in items
+                        if item["state"] != "running" and (instance_id is None
+                            or ATL_CONTAINER.fullmatch(Path(item["path"]).name))]
+    stopped_session_bytes = sum(item["bytes"] for item in stopped_sessions)
     stats = {"ok": True, "version": 1, "dryRun": dry_run, "keep": keep,
              "removedRevisions": [], "prunedBytes": 0, "clonedFiles": 0,
              "duplicateFiles": 0, "duplicateBytes": 0, "skipped": [], "errors": [],
@@ -523,16 +542,15 @@ def maintain(library_root, *, keep=DEFAULT_KEEP, prune=True, dedupe=True,
                 continue
         _maintain_instance(root, identifier, storage, keep=keep, prune=prune,
                            dedupe=dedupe, dry_run=dry_run, stats=stats)
-    if clean_sessions and instance_id is None and not dry_run:
+    if clean_sessions and not dry_run:
         try:
-            cleaned = cleanup_sessions(root, tmp_root)
+            cleaned = cleanup_sessions(root, tmp_root, instance_id=identifier if instance_id is not None else None)
             stats["sessionsRemoved"] = cleaned.get("removed", [])
         except Exception as error:
             stats["errors"].append({"sessions": type(error).__name__ + ": " + str(error)[:160]})
-    if dry_run and clean_sessions and instance_id is None:
+    if dry_run and clean_sessions:
         # Report only: do not ask the cleaner to remove anything.
-        stats["sessionsRemoved"] = [item["path"] for items in session_map.values()
-                                    for item in items if item["state"] != "running"]
+        stats["sessionsRemoved"] = [item["path"] for item in stopped_sessions]
     try:
         after = shutil.disk_usage(root)
     except OSError:

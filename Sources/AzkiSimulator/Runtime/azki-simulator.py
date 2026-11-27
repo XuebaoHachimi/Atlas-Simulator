@@ -13,9 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from azki_simulator.bridge import SessionBridge, create_session, request, private_root, regular_bytes, MAX_MESSAGE
 
 
+SNAPSHOT_ACTIONS = ("instance-snapshot-save", "instance-snapshot-list",
+                    "instance-snapshot-restore", "instance-snapshot-delete")
 BUNDLED_ACTIONS = ("library-catalog", "library-import", "library-delete", "library-delete-all", "library-probe", "prepare-bundled", "instance-storage-finish",
                    "instance-identity", "instance-settings", "instance-parameters", "instance-delete", "instance-reset", "sessions-cleanup",
-                   "session-release", "storage-report", "storage-maintain")
+                   "session-release", "storage-report", "storage-maintain") + SNAPSHOT_ACTIONS
 ACTION_FAILURES = {
     "library-catalog": "读取固件库失败，请稍后重试",
     "library-import": "导入固件失败，请确认所选文件是完整的 OTA 固件包后重试",
@@ -34,6 +36,13 @@ ACTION_FAILURES = {
     "storage-report": "读取存储占用失败",
     "storage-maintain": "整理存储失败；已保存的数据未被删除",
 }
+
+
+def call_timeout(value):
+    seconds = float(value)
+    if not 0 < seconds <= 360:
+        raise argparse.ArgumentTypeError("timeout must be greater than 0 and at most 360 seconds")
+    return seconds
 
 
 def main():
@@ -64,6 +73,15 @@ def main():
             library.add_argument("--virtual-address", help="Requested six-byte virtual Bluetooth address")
             library.add_argument("--skip-oobe", action=argparse.BooleanOptionalAction, default=True,
                                  help="Complete initial setup for new device storage")
+            library.add_argument("--gdb", action="store_true", help="Enable the loopback GDB server")
+            library.add_argument("--gdb-port", type=int, default=0, help="Loopback port (0 allocates a free port)")
+            library.add_argument("--gdb-wait", action="store_true", help="Hold the CPU at reset for GDB")
+        if action in SNAPSHOT_ACTIONS:
+            library.add_argument("--instance-id", required=True)
+            if action != "instance-snapshot-list":
+                library.add_argument("--name", required=True)
+            if action == "instance-snapshot-save":
+                library.add_argument("--force", action="store_true")
         if action in ("instance-identity", "instance-delete", "instance-reset"):
             library.add_argument("--instance-id", required=True)
         if action == "sessions-cleanup":
@@ -140,8 +158,12 @@ def main():
     call = commands.add_parser("call", help="One bounded JSON request over this session's Unix socket")
     call.add_argument("session", type=Path)
     call.add_argument("command", choices=["status", "start", "stop", "input", "screenshot", "logs", "live-get", "live-set",
-                                          "inspect-package", "stage-package", "install", "uninstall"])
+                                          "inspect-package", "stage-package", "install", "uninstall",
+                                          "guest-status", "guest-connect", "guest-install", "guest-operation",
+                                          "guest-inventory", "guest-select", "guest-uninstall", "device-button",
+                                          "pmu-adc-get", "pmu-adc-set"])
     call.add_argument("--arguments", default="{}", help="JSON object")
+    call.add_argument("--timeout", type=call_timeout, help="Override the response deadline in seconds (up to 360)")
     args = parser.parse_args()
     if args.action.startswith('esp32-'):
         from azki_simulator import esp32
@@ -190,7 +212,7 @@ def main():
         result = create_session(args.session, args.source, paths if all(paths.values()) else None,
                                 reservation_nonce=getattr(args, "reservation_nonce", None))
     elif args.action == "call":
-        result = request(args.session, args.command, json.loads(args.arguments))
+        result = request(args.session, args.command, json.loads(args.arguments), timeout=args.timeout)
     else:
         if not 0 <= args.max_runtime <= 28800:
             parser.error("Runtime must be 0 (unlimited) or 1…28800 seconds")
@@ -246,6 +268,10 @@ def failure(action, error):
 
 
 def bundled_action(args):
+    if args.action in SNAPSHOT_ACTIONS:
+        from azki_simulator.instance_storage import named_snapshot
+        return named_snapshot(args.library_root, args.instance_id, args.action.removeprefix("instance-snapshot-"),
+                              name=getattr(args, "name", None), force=getattr(args, "force", False))
     if args.action == "storage-report":
         from azki_simulator.storage_maintenance import report
         return report(args.library_root)
@@ -296,9 +322,23 @@ def bundled_action(args):
     if args.action == "library-probe":
         from azki_simulator.firmware_probe import inspect_firmware
         return {"ok": True, **inspect_firmware(args.input)}
-    from azki_simulator.firmware_catalog import FirmwareCatalog
-    from azki_simulator.bundled_runtime import runtime_readiness, prepare_profile
     engine = args.engine_root.absolute()
+    if args.action == "prepare-bundled":
+        from azki_simulator.bundled_runtime import prepare_profile
+        return prepare_profile(engine, args.library_root, args.profile_id, args.session_root,
+                               reservation_nonce=getattr(args, "reservation_nonce", None),
+                               instance_id=getattr(args, "instance_id", None),
+                               virtual_key_file=getattr(args, "virtual_key_file", None),
+                               virtual_key_sha256=getattr(args, "virtual_key_sha256", None),
+                               virtual_serial=getattr(args, "virtual_serial", None),
+                               virtual_address=getattr(args, "virtual_address", None),
+                               skip_oobe=getattr(args, "skip_oobe", True),
+                               bluetooth_mode=getattr(args, "bluetooth_mode", "virtual"),
+                               esp32_ready_file=getattr(args, "esp32_ready_file", None),
+                               gdb=getattr(args, "gdb", False), gdb_port=getattr(args, "gdb_port", 0),
+                               gdb_wait=getattr(args, "gdb_wait", False))
+    from azki_simulator.firmware_catalog import FirmwareCatalog
+    from azki_simulator.bundled_runtime import runtime_readiness
     runtime = runtime_readiness(engine)
     catalog = FirmwareCatalog(engine.parent / "Firmware", args.library_root,
                               distribution="public" if runtime.get("profile") == "public" else None)
@@ -317,16 +357,7 @@ def bundled_action(args):
                 "presets": catalog.hardware_presets(), "runtime": runtime}
     if args.action == "library-import":
         return {"ok": True, "version": 1, **catalog.import_file(args.input, model=args.model)}
-    return prepare_profile(engine, args.library_root, args.profile_id, args.session_root,
-                           reservation_nonce=getattr(args, "reservation_nonce", None),
-                           instance_id=getattr(args, "instance_id", None),
-                           virtual_key_file=getattr(args, "virtual_key_file", None),
-                           virtual_key_sha256=getattr(args, "virtual_key_sha256", None),
-                           virtual_serial=getattr(args, "virtual_serial", None),
-                           virtual_address=getattr(args, "virtual_address", None),
-                           skip_oobe=getattr(args, "skip_oobe", True),
-                           bluetooth_mode=getattr(args, 'bluetooth_mode', 'virtual'),
-                           esp32_ready_file=getattr(args, 'esp32_ready_file', None))
+    raise ValueError("Unsupported bundled action")
 
 
 if __name__ == "__main__":

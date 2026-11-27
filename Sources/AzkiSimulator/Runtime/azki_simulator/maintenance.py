@@ -28,6 +28,8 @@ from .minative import _decode, _directory_fd, _path
 
 TMP_ROOT = Path("/private/tmp")
 SESSION_PREFIXES = ("azki-b-", "azki-sim-", "azki-cmd-")
+ATL_CONTAINER = re.compile(r"atl-[0-9a-f]{6,16}\Z")
+ATL_OWNER = ".atlas-owner.json"
 SDK_STATE = re.compile(r"rksim(?:-[A-Za-z0-9_-]{1,32})?\Z")
 SDK_RUN = re.compile(r"[A-Za-z0-9]{1,6}\Z")
 # A root with no process/socket evidence is treated as live while this young:
@@ -46,6 +48,21 @@ class MaintenanceError(ValueError):
 
 class _Foreign(OSError):
     pass
+
+
+def validate_run_socket_paths(run_root, *, nested_peer=True):
+    """Reject Darwin Unix socket paths that exceed sun_path's 103 usable bytes."""
+    run = _path(run_root)
+    temporary = run / "tmp/q66-qmp-00000000"
+    paths = (temporary / "input.sock", temporary / ("peer/hci.sock" if nested_peer else "hci.sock"))
+    if any(len(os.fsencode(path)) > 103 for path in paths):
+        from .minative import MError
+        raise MError("unsafe_session", "Run path is too long for bounded Unix sockets (103 bytes)")
+
+
+def validate_container_socket_paths(container):
+    """Validate a prospective container before preparing its private session."""
+    validate_run_socket_paths(_path(container) / "session/m-000000000000")
 
 
 # ---------------------------------------------------------------- removal
@@ -596,6 +613,42 @@ def _cmd_leftovers_only(path):
         return False
 
 
+def atlas_owner(root):
+    """Read the short container's library and instance ownership without following links."""
+    if not ATL_CONTAINER.fullmatch(root.name):
+        return None
+    session = root / "session"
+    try:
+        os.close(_directory_fd(root, private=True))
+        owner = _read_json(root / ATL_OWNER)
+        if owner is None and os.path.lexists(root / ATL_OWNER):
+            return None
+        if os.path.lexists(session):
+            os.close(_directory_fd(session, private=True))
+        binding_path = session / "instance-storage.json"
+        binding = _read_json(binding_path)
+        if binding is None and os.path.lexists(binding_path):
+            return None
+        if binding is not None:
+            if binding.get("sessionRoot", str(session)) != str(session):
+                return None
+            bound = {key: binding.get(key) for key in ("libraryRoot", "instanceID")}
+            if bound["instanceID"] is None:
+                return None
+            if owner is not None and owner != bound:
+                return None
+            owner = bound
+        if not isinstance(owner, dict) or set(owner) != {"libraryRoot", "instanceID"}:
+            return None
+        _path(owner["libraryRoot"])
+        if owner["instanceID"] is not None:
+            from .instance_storage import _uuid
+            _uuid(owner["instanceID"])
+        return owner
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _session_candidates(tmp_root, library_root):
     try:
         entries = sorted(os.listdir(tmp_root))
@@ -603,7 +656,7 @@ def _session_candidates(tmp_root, library_root):
         raise MaintenanceError("tmp_unavailable", "无法读取临时目录 " + str(tmp_root) + "：" + error.strerror) from error
     for name in entries:
         path = tmp_root / name
-        if name.startswith(SESSION_PREFIXES):
+        if name.startswith(SESSION_PREFIXES) or ATL_CONTAINER.fullmatch(name):
             yield path, library_root
         elif SDK_STATE.fullmatch(name):
             try:
@@ -627,11 +680,18 @@ def _session_candidates(tmp_root, library_root):
                         yield candidate, path / "library"
 
 
-def _release_if_idle(path, library_root, *, now, discard_unstarted=False):
+def _release_if_idle(path, library_root, *, now, discard_unstarted=False, instance_id=None):
     """Check ownership and liveness while holding exclusion against startup."""
     try:
         with ExitStack() as stack:
             _run_lease(path, stack)
+            if ATL_CONTAINER.fullmatch(path.name):
+                owner = atlas_owner(path)
+                if owner is None:
+                    return "unknown-atlas-owner"
+                if owner["libraryRoot"] != str(library_root) or (
+                        instance_id is not None and owner["instanceID"] != instance_id):
+                    return "different-atlas-owner"
             state, newest = session_state(path)
             if state in ("running", "unconfirmed"):
                 return state
@@ -654,12 +714,16 @@ def _release_if_idle(path, library_root, *, now, discard_unstarted=False):
     return None
 
 
-def cleanup_sessions(library_root=None, tmp_root=TMP_ROOT, *, now=None):
+def cleanup_sessions(library_root=None, tmp_root=TMP_ROOT, *, now=None, instance_id=None):
     tmp_root = _path(tmp_root)
     now = time.time() if now is None else now
     result = {"ok": True, "version": 1, "removed": [], "kept": [], "reasons": {}}
     protected = _protected_paths()
     for path, owner_library in _session_candidates(tmp_root, library_root):
+        if instance_id is not None:
+            owner = atlas_owner(path)
+            if owner is None or owner != {"libraryRoot": str(library_root), "instanceID": instance_id}:
+                continue
         try:
             info = path.lstat()
         except OSError:
@@ -670,7 +734,7 @@ def cleanup_sessions(library_root=None, tmp_root=TMP_ROOT, *, now=None):
         if any(item == real or item.startswith(real + "/") for item in protected):
             reason = "in-use-by-this-command"
         else:
-            reason = _release_if_idle(path, owner_library, now=now)
+            reason = _release_if_idle(path, owner_library, now=now, instance_id=instance_id)
         if reason is None:
             result["removed"].append(real)
         else:
@@ -681,7 +745,7 @@ def cleanup_sessions(library_root=None, tmp_root=TMP_ROOT, *, now=None):
 
 def release_session(library_root, root):
     root = _path(root)
-    if root.parent == TMP_ROOT and root.name.startswith(("azki-b-", "azki-sim-")):
+    if root.parent == TMP_ROOT and (root.name.startswith(("azki-b-", "azki-sim-")) or ATL_CONTAINER.fullmatch(root.name)):
         pass
     elif (root.parent.parent == TMP_ROOT and SDK_STATE.fullmatch(root.parent.name)
           and SDK_RUN.fullmatch(root.name) and root.name != "keys" and library_root == root.parent / "library"):

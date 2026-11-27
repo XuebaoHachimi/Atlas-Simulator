@@ -16,7 +16,8 @@ import stat
 from .firmware_catalog import (CatalogError, FirmwareCatalog, _atomic_json, _copy,
                                EXECUTION_PROFILES, _need, _sha, _text, storage_mode)
 from .minative import (INCLUDED_PROFILE_IDS, _canonical, _decode, _directory_fd,
-                       _open_file, _path, _pin, _read, inspect_backend)
+                       _digest, _open_file, _path, _pin, _read, inspect_backend)
+from .minative_launch import debugger_options
 
 SCHEMA = "azki.simulator.engine.v1"
 MAX_ENGINE_FILES = 20000
@@ -134,13 +135,16 @@ def _materialize(engine, prepared):
 
 
 def prepare_profile(engine_root, library_root, profile_id, session_root, *, reservation_nonce=None, instance_id=None,
-                    virtual_key_file=None, virtual_key_sha256=None, virtual_serial=None, virtual_address=None, skip_oobe=True, bluetooth_mode="virtual", esp32_ready_file=None):
+                    virtual_key_file=None, virtual_key_sha256=None, virtual_serial=None, virtual_address=None,
+                    skip_oobe=True, bluetooth_mode="virtual", esp32_ready_file=None,
+                    gdb=False, gdb_port=0, gdb_wait=False):
     """Create static inputs and a new local session; never start a process.
 
     session_root is a new private container. The returned session directory is
     <session_root>/session; <session_root>/prepared contains copied runner/core
     inputs. No sealed application file or original import is modified.
     """
+    debugger = debugger_options(profile_id, enabled=gdb, port=gdb_port, wait=gdb_wait)
     engine = _manifest(engine_root)
     catalog = FirmwareCatalog(engine["root"].parent / "Firmware", library_root,
                               distribution="public" if engine["manifest"]["profile"] == "public" else "local")
@@ -151,7 +155,18 @@ def prepare_profile(engine_root, library_root, profile_id, session_root, *, rese
     # and the user is never asked to match a cataloged version.
     imported = catalog.imported_id(profile_id)
     resolved = catalog.resolve_generic(profile_id) if imported else catalog.resolve_profile(profile_id)
+    recipe = resolved["recipe"]
+    if debugger is not None:
+        debugger = debugger_options(profile_id, enabled=True, port=gdb_port, wait=gdb_wait,
+                                    model=recipe["model"], chip=recipe.get("ap", {}).get("chip"))
     container = _path(session_root)
+    from .maintenance import ATL_CONTAINER, ATL_OWNER, session_lease, validate_container_socket_paths
+    short_container = ATL_CONTAINER.fullmatch(container.name) is not None
+    if short_container:
+        validate_container_socket_paths(container)
+        if instance_id is not None:
+            from .instance_storage import _uuid
+            _uuid(instance_id)
     from .bridge import SessionReservation
     reservation = SessionReservation(container, reservation_nonce) if reservation_nonce is not None else None
     if reservation is None:
@@ -162,7 +177,6 @@ def prepare_profile(engine_root, library_root, profile_id, session_root, *, rese
             raise CatalogError("session_exists", "准备目录已存在，请使用新的独立会话目录") from error
         finally:
             os.close(parent)
-    from .maintenance import session_lease
     prepared = container / "prepared"
     with ExitStack() as stack:
         if reservation is not None:
@@ -170,6 +184,9 @@ def prepare_profile(engine_root, library_root, profile_id, session_root, *, rese
         stack.enter_context(session_lease(container))
         if reservation is not None:
             reservation.check()
+        if short_container:
+            _write_json(container / ATL_OWNER, {"libraryRoot": str(_path(library_root)), "instanceID": instance_id})
+        if reservation is not None:
             os.mkdir("prepared", mode=0o700, dir_fd=reservation.fd)
         else:
             prepared.mkdir(mode=0o700)
@@ -225,6 +242,9 @@ def prepare_profile(engine_root, library_root, profile_id, session_root, *, rese
                                prepared=prepared_assets, dependency_paths=dependencies, bridge_paths=bridge_paths,
                                bootstrap=engine["root"] / engine["manifest"]["entrypoints"]["bootstrap"],
                                engine_root=engine["root"], engine_info=engine)
+        if debugger is not None:
+            plan["identity"]["debugger"] = debugger
+            plan["approvalDigest"] = _digest(plan["identity"])
         from .minative_bridge import create_minative_session
         if reservation is not None:
             reservation.check()

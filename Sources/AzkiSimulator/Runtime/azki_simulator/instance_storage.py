@@ -11,8 +11,10 @@ Synthetic virtual identity/authentication state is a separate revision object.
 No imported factory/authkey, AP or resource image is accepted by this API.
 """
 from __future__ import annotations
+from contextlib import closing
 import ctypes
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
@@ -34,6 +36,9 @@ BLOCK = 131072
 MAX_DATA = 512 * 1024 * 1024
 MAX_REVISIONS = 8
 ID = re.compile(r"[a-zA-Z0-9_.@-]{1,128}\Z")
+SNAPSHOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+SNAPSHOT_MANIFEST = "snapshot.json"
+MAX_SNAPSHOT_FILE = 4 * 1024**3
 NOR_PROFILE = "q66@4.100.177"
 NOR_AP_SHA256 = "ff74c6f467529963b6afd40669437d8ec39a02e48c10d0893739847b3ba3dc2b"
 NOR_LAYOUT = {"apSHA256": NOR_AP_SHA256, "apBytes": 12292708, "apOffset": 0xC0000,
@@ -551,7 +556,7 @@ def erased_sha256(size):
     return _ERASED_SHA256[size]
 
 
-def _copy(source, target, *, erased_prefix=0, preserved_prefix=0):
+def _copy(source, target, *, erased_prefix=0, preserved_prefix=0, max_bytes=MAX_DATA):
     if not erased_prefix and not preserved_prefix:
         try:
             if _clone_file(source, target):
@@ -560,12 +565,12 @@ def _copy(source, target, *, erased_prefix=0, preserved_prefix=0):
             # Validated, unsupported or racing: the byte-copy path below
             # repeats every safety check and remains the authority.
             pass
-    source_fd, before = _open_file(source, MAX_DATA)
+    source_fd, before = _open_file(source, max_bytes)
     directory = _directory_fd(target.parent, private=True)
     target_fd = None
     try:
         if (type(erased_prefix) is not int or type(preserved_prefix) is not int
-                or not 0 <= erased_prefix <= MAX_DATA - before.st_size
+                or not 0 <= erased_prefix <= max_bytes - before.st_size
                 or not 0 <= preserved_prefix <= before.st_size):
             raise ValueError("Invalid erased NOR prefix")
         target_fd = os.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
@@ -1275,9 +1280,9 @@ def _open_or_create(root, model):
     return InstanceStorage(root)
 
 
-def _initial_pin(path):
+def _initial_pin(path, *, limit=MAX_DATA):
     _private(path)
-    fd, info = _open_file(path, MAX_DATA, private=True)
+    fd, info = _open_file(path, limit, private=True)
     try:
         digest = hashlib.sha256()
         while chunk := os.read(fd, 1024 * 1024):
@@ -1289,6 +1294,263 @@ def _initial_pin(path):
         return digest.hexdigest()
     finally:
         os.close(fd)
+
+
+class SnapshotError(ValueError):
+    code = "snapshot_error"
+
+
+def _snapshot_files(folder, *, revision=False):
+    os.close(_directory_fd(folder, private=True))
+    files = {}
+    for path in folder.iterdir():
+        if revision and path.name.startswith((".accepted-", ".json-")):
+            continue  # Incomplete publication artifacts are outside the commit.
+        if not revision and path.name == SNAPSHOT_MANIFEST:
+            continue
+        if path.name == SNAPSHOT_MANIFEST:
+            raise SnapshotError("已提交版本包含保留的快照文件名")
+        _private(path)
+        files[path.name] = path
+    return files
+
+
+def _snapshot_revision(folder, manifest, model, instance_id, revision_id, records):
+    """Bind snapshot metadata to the original committed revision and geometry."""
+    firmware = Firmware(**manifest["firmware"])
+    firmware.validate()
+    if manifest.get("revision") != revision_id or firmware.model != model:
+        raise SnapshotError("快照版本或机型与实例不匹配")
+    if firmware.data_format == "xring-emmc" and manifest.get("committed") is not True:
+        raise SnapshotError("eMMC 版本尚未提交")
+    for filename, size, digest, _ in firmware.images:
+        record = records.get(filename, {})
+        if record.get("bytes") != size or (digest and manifest.get(digest) != record.get("sha256")):
+            raise SnapshotError(f"快照镜像大小或摘要与已提交版本不匹配（{filename}）")
+    dormant = manifest.get("dormantNor")
+    if dormant is not None:
+        record = records.get("nor-config.dormant.bin", {})
+        if (not isinstance(dormant, dict) or type(dormant.get("bytes")) is not int
+                or record.get("bytes") != dormant["bytes"]):
+            raise SnapshotError("休眠 NOR 镜像缺失或大小不符")
+    if VIRTUAL_SHA in manifest:
+        if not _hex(manifest[VIRTUAL_SHA], 64):
+            raise SnapshotError("快照虚拟对端状态摘要无效")
+        _virtual_read(folder / VIRTUAL_STATE, manifest[VIRTUAL_SHA], instance_id=instance_id)
+    elif VIRTUAL_STATE in records:
+        raise SnapshotError("快照包含未记录的虚拟对端状态")
+    return firmware
+
+
+def _read_snapshot(folder, instance_id, model):
+    os.close(_directory_fd(folder, private=True))
+    metadata = _json(folder / SNAPSHOT_MANIFEST)
+    if (type(metadata.get("version")) is not int or metadata["version"] != 1
+            or metadata.get("name") != folder.name or metadata.get("instanceID") != instance_id
+            or metadata.get("model") != model or not isinstance(metadata.get("profileID"), str)
+            or not ID.fullmatch(metadata["profileID"]) or not isinstance(metadata.get("revisionID"), str)
+            or not re.fullmatch(r"r-[0-9a-f]{32}", metadata["revisionID"])
+            or not isinstance(metadata.get("createdAt"), str)
+            or not isinstance(metadata.get("files"), dict) or "revision.json" not in metadata["files"]):
+        raise SnapshotError("快照元数据与实例不匹配或内容无效")
+    try:
+        if datetime.fromisoformat(metadata["createdAt"]).tzinfo is None:
+            raise ValueError()
+    except ValueError as error:
+        raise SnapshotError("快照创建时间无效") from error
+    for name, record in metadata["files"].items():
+        if (Path(name).name != name or name in ("", ".", "..", SNAPSHOT_MANIFEST)
+                or not isinstance(record, dict) or set(record) != {"bytes", "sha256"}
+                or type(record["bytes"]) is not int or not 0 <= record["bytes"] <= MAX_SNAPSHOT_FILE
+                or not _hex(record["sha256"], 64)):
+            raise SnapshotError("快照文件清单无效")
+    return metadata
+
+
+def _copy_snapshot_file(source, target):
+    if source.name == "emmc.img":
+        from .xring_storage import copy_image
+        copy_image(source, target)
+    else:
+        _copy(source, target, max_bytes=MAX_SNAPSHOT_FILE)
+
+
+def _exchange_paths(first, second):
+    """Atomically exchange two entries in one directory, including nonempty directories."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    exchange = getattr(libc, "renameatx_np" if sys.platform == "darwin" else "renameat2", None)
+    if exchange is None:
+        raise OSError(errno.ENOTSUP, "Atomic snapshot exchange is unavailable")
+    exchange.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    exchange.restype = ctypes.c_int
+    fd = _directory_fd(first.parent, private=True)
+    try:
+        if exchange(fd, os.fsencode(first.name), fd, os.fsencode(second.name), 2):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(second))
+    finally:
+        os.close(fd)
+
+
+def _publish_snapshot_entry(staged, target):
+    """Retain the original entry for rollback until the directory is synced."""
+    existed = os.path.lexists(target)
+    if existed:
+        _exchange_paths(staged, target)
+    else:
+        os.rename(staged, target)
+    try:
+        _sync_dir(target.parent)
+    except BaseException:
+        if existed:
+            _exchange_paths(staged, target)
+        else:
+            os.rename(target, staged)
+        _sync_dir(target.parent)
+        raise
+
+
+def _save_snapshot(store, target, instance_id, *, force):
+    if os.path.lexists(target):
+        if not force:
+            raise SnapshotError("同名快照已存在；请使用 --force 覆写")
+        _snapshot_files(target)
+    head = store.head()
+    if head is None:
+        raise SnapshotError("实例没有已提交的 HEAD 版本")
+    revision, manifest, firmware = head
+    staged = target.parent / (".save-" + uuid.uuid4().hex)
+    staged.mkdir(mode=0o700)
+    try:
+        records = {}
+        for name, source in _snapshot_files(revision, revision=True).items():
+            copy = staged / name
+            _copy_snapshot_file(source, copy)
+            records[name] = {"bytes": copy.stat().st_size, "sha256": _initial_pin(copy, limit=MAX_SNAPSHOT_FILE)}
+        if _json(staged / "revision.json") != manifest:
+            raise SnapshotError("已提交版本的元数据在快照复制期间发生改变")
+        _snapshot_revision(staged, manifest, firmware.model, instance_id, revision.name, records)
+        metadata = {"version": 1, "name": target.name, "instanceID": instance_id,
+                    "profileID": firmware.profile, "model": firmware.model, "revisionID": revision.name,
+                    "createdAt": datetime.now(timezone.utc).isoformat(), "files": records}
+        _atomic_json(staged / SNAPSHOT_MANIFEST, metadata)
+        _sync_dir(staged)
+        _publish_snapshot_entry(staged, target)
+        return metadata
+    finally:
+        if staged.is_dir():
+            from .maintenance import remove_tree
+            remove_tree(staged.parent, staged.name)
+
+
+def _restore_snapshot(store, source, instance_id):
+    from .maintenance import _head_name, remove_tree
+    metadata = _read_snapshot(source, instance_id, store.info["model"])
+    files = _snapshot_files(source)
+    records = metadata["files"]
+    if files.keys() != records.keys():
+        raise SnapshotError("快照文件与清单不匹配")
+    for name, path in files.items():
+        record = records[name]
+        if path.stat().st_size != record["bytes"] or _initial_pin(path, limit=MAX_SNAPSHOT_FILE) != record["sha256"]:
+            raise SnapshotError(f"快照文件大小或 SHA-256 摘要校验失败（{name}）")
+    manifest = _json(files["revision.json"])
+    firmware = _snapshot_revision(source, manifest, store.info["model"], instance_id, metadata["revisionID"], records)
+    if firmware.profile != metadata["profileID"]:
+        raise SnapshotError("快照固件 profile 与版本记录不匹配")
+
+    head_path = store.root / "head.json"
+    previous = _head_name(store.root)
+    if previous is None and os.path.lexists(head_path):
+        raise SnapshotError("现有 HEAD 记录无效")
+    revisions = store.root / "revisions"
+    os.close(_directory_fd(revisions, private=True))
+    token = uuid.uuid4().hex
+    staged, revision = revisions / (".restore-" + token), revisions / ("r-" + token)
+    staged_head = store.root / (".json-" + token)
+    staged.mkdir(mode=0o700)
+    moved = publishing = published = False
+    try:
+        for name, path in files.items():
+            if name != "revision.json":
+                copy = staged / name
+                _copy_snapshot_file(path, copy)
+                record = records[name]
+                if copy.stat().st_size != record["bytes"] or _initial_pin(copy, limit=MAX_SNAPSHOT_FILE) != record["sha256"]:
+                    raise SnapshotError(f"恢复镜像未通过 SHA-256 校验（{name}）")
+        manifest.pop("sessionWorkDisk", None)
+        manifest.pop("sessionRoot", None)
+        manifest.update(revision=revision.name, previous=previous, restoredFrom=metadata["revisionID"],
+                        snapshotFiles={name: record for name, record in records.items() if name != "revision.json"})
+        _atomic_json(staged / "revision.json", manifest)
+        _sync_dir(staged)
+        os.rename(staged, revision)
+        moved = True
+        _sync_dir(revisions)
+        _atomic_json(staged_head, {"revision": revision.name})
+        publishing = True
+        _publish_snapshot_entry(staged_head, head_path)
+        published = True
+        return revision.name
+    finally:
+        head_unchanged = not publishing or (not published and (
+            not os.path.lexists(head_path) or (previous is not None and _head_name(store.root) == previous)))
+        if head_unchanged or published:
+            staged_head.unlink(missing_ok=True)
+        if not moved:
+            remove_tree(staged.parent, staged.name)
+        elif head_unchanged:
+            remove_tree(revision.parent, revision.name)
+
+
+def named_snapshot(library_root, instance_id, operation, *, name=None, force=False):
+    """Manage an independent named copy under the same lock used for HEAD commits."""
+    from .maintenance import remove_tree
+    if operation not in ("save", "list", "restore", "delete"):
+        raise SnapshotError("未知的快照操作")
+    if operation != "list" and (not isinstance(name, str) or not SNAPSHOT_NAME.fullmatch(name)):
+        raise SnapshotError("快照名称需以字母或数字开头，最长 64 个字符，仅允许字母、数字、点、下划线和连字符")
+    root = _instance_root(library_root, instance_id)
+    result = {"ok": True, "version": 1, "instanceID": instance_id}
+    try:
+        os.close(_directory_fd(root))
+        store = InstanceStorage(root)
+    except BlockingIOError as error:
+        raise SnapshotError("实例存储正在使用，请先结束当前存储事务") from error
+    with closing(store):
+        if operation in ("save", "restore") and os.path.lexists(root / "pending.json"):
+            raise SnapshotError("实例存在未结算的存储事务（pending.json）")
+        folder = root.parent / "snapshots"
+        if operation == "save" and not os.path.lexists(folder):
+            folder.mkdir(mode=0o700)
+            _sync_dir(folder.parent)
+        if not os.path.lexists(folder):
+            if operation == "list":
+                return {**result, "snapshots": [], "invalidSnapshots": []}
+            raise SnapshotError("指定快照不存在")
+        os.close(_directory_fd(folder, private=True))
+        entries = sorted(path.name for path in folder.iterdir() if SNAPSHOT_NAME.fullmatch(path.name))
+        if operation == "list":
+            snapshots, invalid = [], []
+            for entry in entries:
+                try:
+                    snapshots.append(_read_snapshot(folder / entry, instance_id, store.info["model"]))
+                except (OSError, ValueError):
+                    invalid.append(entry)
+            return {**result, "snapshots": snapshots, "invalidSnapshots": invalid}
+        target = folder / name
+        if operation == "save":
+            if name not in entries and os.path.lexists(target):
+                raise SnapshotError("快照名称与现有目录的大小写冲突")
+            return {**result, "snapshot": _save_snapshot(store, target, instance_id, force=force)}
+        if name not in entries:
+            raise SnapshotError("指定快照不存在")
+        if operation == "restore":
+            return {**result, "name": name, "revisionID": _restore_snapshot(store, target, instance_id)}
+        os.close(_directory_fd(target, private=True))
+        remove_tree(folder, name)
+        _sync_dir(folder)
+        return {**result, "name": name, "deleted": True}
 
 
 def requested_virtual_identity(serial, address, model):
