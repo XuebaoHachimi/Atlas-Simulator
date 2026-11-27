@@ -7,7 +7,13 @@ while [ -L "$self" ]; do
     case "$link" in /*) self=$link ;; *) self="$dir/$link" ;; esac
 done
 base=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
-engine=${ATLAS_SIM_ENGINE:-/Applications/Azki Simulator.app/Contents/Resources/Engine}
+engine=${ATLAS_SIM_ENGINE:-}
+if [ -z "$engine" ]; then
+    engine='/Applications/Atlas Simulator.app/Contents/Resources/Engine'
+    if [ ! -d "$engine" ]; then
+        engine='/Applications/Azki Simulator.app/Contents/Resources/Engine'
+    fi
+fi
 python="$engine/python/bin/python3.12"
 if [ ! -x "$python" ]; then
     python=python3

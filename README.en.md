@@ -1,4 +1,4 @@
-# Azki Simulator
+# Atlas Simulator
 
 [简体中文](README.md) · [Build instructions](docs/BUILDING.en.md) · [GPL-2.0](LICENSE)
 
@@ -28,7 +28,7 @@ External Bluetooth remains experimental. Successful pairing and communication wi
 Requires **Apple Silicon and macOS 15 or later**. The app bundles its interpreter and emulator core; users do not need Python, Homebrew or development tools.
 
 1. Download the `.dmg` from [Releases](https://github.com/AzumaChiaki/Azki-Simulator/releases/latest); the source archives are optional.
-2. Open the DMG and drag **Azki Simulator** into **Applications**.
+2. Open the DMG and drag **Atlas Simulator** into **Applications**.
 3. Import firmware you are entitled to use, create an instance, select a firmware version and start it.
 
 The repository and automated builds **exclude wearable OTA firmware, real-device identities, test instances and personal logs**. Firmware is imported locally and is not uploaded to this repository. Preserve your instance data; the application retains the previous storage snapshot when switching versions.

@@ -14,8 +14,33 @@ import uuid
 from support import environment, fixture, make_session, simulator_at
 from atlas_sim import AtlasError, write_json
 from atlas_sim import cli, gestures, matrix, mcp_server, packages, params, snapshots
+from atlas_sim.app_store import AppStore
 from atlas_sim.client import Client
 from atlas_sim.env import Environment
+
+
+class EnvironmentTests(unittest.TestCase):
+    def test_atlas_defaults_use_the_app_data_paths(self):
+        with patch.dict(os.environ, clear=True):
+            support = Path.home() / "Library/Application Support"
+            self.assertEqual(Environment.discover().library,
+                             (support / "com.hachimi.atlas.simulator/FirmwareLibrary").resolve())
+            self.assertEqual(AppStore().root, support / "AtlasSimulator/Instances")
+
+    def test_explicit_engine_overrides_atlas_and_legacy_installations(self):
+        with fixture() as directory:
+            root = Path(directory).resolve()
+            atlas = root / "Atlas Simulator.app/Contents/Resources/Engine"
+            legacy = root / "Azki Simulator.app/Contents/Resources/Engine"
+            explicit = root / "custom Engine"
+            legacy.mkdir(parents=True)
+            with patch.dict(os.environ, clear=True), \
+                 patch("atlas_sim.env._ATLAS_ENGINE", atlas), patch("atlas_sim.env._LEGACY_ENGINE", legacy):
+                self.assertEqual(Environment.discover().engine, legacy)
+                atlas.mkdir(parents=True)
+                self.assertEqual(Environment.discover().engine, atlas)
+                with patch.dict(os.environ, {"ATLAS_SIM_ENGINE": str(explicit)}):
+                    self.assertEqual(Environment.discover().engine, explicit)
 
 
 class PackageTests(unittest.TestCase):

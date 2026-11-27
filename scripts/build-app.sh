@@ -15,7 +15,7 @@ if [ "$#" -ge 2 ]; then
 else
   output="$(azki_dist_output)"
 fi
-final_app="$output/Azki Simulator.app"
+final_app="$output/Atlas Simulator.app"
 test -f "$engine/manifest.json"
 test -x "$engine/python/bin/python3.12"
 test -x "$engine/project/backend/build/qemu-system-arm"
@@ -24,7 +24,7 @@ configuration="${AZKI_BUILD_CONFIGURATION:-release}"
 case "$configuration" in debug|release) ;; *) echo "Invalid build configuration: $configuration" >&2; exit 2 ;; esac
 azki_temporary_work
 build="$azki_work/swift"
-app="$azki_work/Azki Simulator.app"
+app="$azki_work/Atlas Simulator.app"
 /usr/bin/xcrun swift build --disable-sandbox --scratch-path "$build" -c "$configuration" -j "${AZKI_BUILD_JOBS:-2}"
 bin="$(/usr/bin/xcrun swift build --scratch-path "$build" -c "$configuration" --show-bin-path)"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Firmware"
@@ -60,8 +60,8 @@ build = (root / 'BUILD_NUMBER').read_text().strip()
 if not build.isdecimal() or int(build) < 1:
     raise SystemExit('BUILD_NUMBER must be a positive integer')
 info = {
-    'CFBundleExecutable': 'AzkiSimulator', 'CFBundleIdentifier': 'com.azki.AzkiSimulator',
-    'CFBundleName': 'Azki Simulator', 'CFBundleDisplayName': 'Azki Simulator',
+    'CFBundleExecutable': 'AzkiSimulator', 'CFBundleIdentifier': 'com.hachimi.atlas.simulator',
+    'CFBundleName': 'Atlas Simulator', 'CFBundleDisplayName': 'Atlas Simulator',
     'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version,
     'CFBundleVersion': build, 'LSMinimumSystemVersion': '15.0',
     'CFBundleIconFile': 'AppIcon', 'NSHighResolutionCapable': True,
@@ -76,5 +76,5 @@ PY
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 /usr/bin/codesign --verify --deep --strict "$app"
 rm -rf -- "$final_app"
-mv -- "$app" "$final_app"
+azki_publish_app "$app" "$final_app"
 printf '%s\n' "$final_app"

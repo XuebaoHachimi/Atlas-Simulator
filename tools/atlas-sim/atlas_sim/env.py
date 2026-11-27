@@ -12,8 +12,9 @@ from threading import Lock
 from . import AtlasError, path
 
 _TOOL = Path(__file__).resolve().parents[1]
-_ENGINE = Path("/Applications/Azki Simulator.app/Contents/Resources/Engine")
-_LIBRARY = Path.home() / "Library/Application Support/com.azki.AzkiSimulator/FirmwareLibrary"
+_ATLAS_ENGINE = Path("/Applications/Atlas Simulator.app/Contents/Resources/Engine")
+_LEGACY_ENGINE = Path("/Applications/Azki Simulator.app/Contents/Resources/Engine")
+_LIBRARY = Path.home() / "Library/Application Support/com.hachimi.atlas.simulator/FirmwareLibrary"
 _IMPORT_LOCK = Lock()
 
 
@@ -30,7 +31,10 @@ class Environment:
         def setting(name, default):
             return path(os.environ.get("ATLAS_SIM_" + name, default)).resolve()
 
-        engine = setting("ENGINE", _ENGINE)
+        engine_setting = os.environ.get("ATLAS_SIM_ENGINE")
+        if not engine_setting:
+            engine_setting = _ATLAS_ENGINE if _ATLAS_ENGINE.is_dir() else _LEGACY_ENGINE
+        engine = path(engine_setting).resolve()
         runtime = setting("RUNTIME", _TOOL.parent.parent / "Sources/AzkiSimulator/Runtime/azki-simulator.py")
         if runtime.is_dir():
             runtime /= "azki-simulator.py"

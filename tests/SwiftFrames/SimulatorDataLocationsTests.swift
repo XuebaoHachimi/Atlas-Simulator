@@ -4,7 +4,7 @@ import Darwin
 @testable import AzkiSimulator
 
 final class SimulatorDataLocationsTests: XCTestCase {
-    private let developmentID = "com.azki.AzkiSimulator.development.q65-o62m-20261102"
+    private let developmentID = "com.hachimi.atlas.simulator.development.q65-o62m-20261102"
     private let support = URL(fileURLWithPath: "/unused-user-support", isDirectory: true)
 
     private func withDirectory(_ body: (URL) throws -> Void) throws {
@@ -39,16 +39,16 @@ final class SimulatorDataLocationsTests: XCTestCase {
     }
 
     func testProductionAndInvalidDevelopmentIdentitiesIgnoreOverride() throws {
-        let invalidIDs: [String?] = [nil, "com.azki.AzkiSimulator", "com.azki.AzkiSimulator.development.",
-            "com.azki.AzkiSimulator.development.UPPER", "com.azki.AzkiSimulator.development.a/b",
-            "com.azki.AzkiSimulator.development.a.b", "com.azki.AzkiSimulator.development." + String(repeating: "x", count: 65)]
+        let invalidIDs: [String?] = [nil, "com.hachimi.atlas.simulator", "com.hachimi.atlas.simulator.development.",
+            "com.hachimi.atlas.simulator.development.UPPER", "com.hachimi.atlas.simulator.development.a/b",
+            "com.hachimi.atlas.simulator.development.a.b", "com.hachimi.atlas.simulator.development." + String(repeating: "x", count: 65)]
         for identifier in invalidIDs {
             let locations = try SimulatorDataLocations.resolve(bundleIdentifier: identifier,
                 environment: [SimulatorDataLocations.developmentDataRootVariable: "/missing/invalid/override"],
                 applicationSupport: support)
-            XCTAssertEqual(locations.instanceRoot.path, "/unused-user-support/AzkiSimulator/Instances")
-            XCTAssertEqual(locations.firmwareRoot.path, "/unused-user-support/com.azki.AzkiSimulator/FirmwareLibrary")
-            XCTAssertEqual(locations.appSupportRoot.path, "/unused-user-support/com.azki.AzkiSimulator")
+            XCTAssertEqual(locations.instanceRoot.path, "/unused-user-support/AtlasSimulator/Instances")
+            XCTAssertEqual(locations.firmwareRoot.path, "/unused-user-support/com.hachimi.atlas.simulator/FirmwareLibrary")
+            XCTAssertEqual(locations.appSupportRoot.path, "/unused-user-support/com.hachimi.atlas.simulator")
             XCTAssertFalse(locations.isolatedDevelopment)
         }
     }
@@ -67,10 +67,10 @@ final class SimulatorDataLocationsTests: XCTestCase {
             let override = [SimulatorDataLocations.developmentDataRootVariable: root.path]
             let cases: [(String?, [String: String], Bool)] = [
                 (developmentID, override, true),
-                ("com.azki.AzkiSimulator", override, false),
+                ("com.hachimi.atlas.simulator", override, false),
                 (nil, override, false),
-                ("com.azki.AzkiSimulator.development.", override, false),
-                ("com.azki.AzkiSimulator.development.UPPER", override, false),
+                ("com.hachimi.atlas.simulator.development.", override, false),
+                ("com.hachimi.atlas.simulator.development.UPPER", override, false),
                 (developmentID, [:], false),
                 (developmentID, ["AZKI_SIMULATOR_DATA_ROOT": root.path], false)
             ]

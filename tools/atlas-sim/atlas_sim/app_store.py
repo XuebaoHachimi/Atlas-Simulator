@@ -1,4 +1,4 @@
-"""Azki Simulator instance records, with descriptor-relative, locked updates."""
+"""Atlas Simulator instance records, with descriptor-relative, locked updates."""
 from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
@@ -15,7 +15,7 @@ import uuid
 
 from . import AtlasError, DIR_FLAGS, READ_FLAGS
 
-DEFAULT_ROOT = Path.home() / "Library/Application Support/AzkiSimulator/Instances"
+DEFAULT_ROOT = Path.home() / "Library/Application Support/AtlasSimulator/Instances"
 FILENAME = "instances.json"
 LOCKNAME = ".instances.lock"
 MAX_BYTES = 128 * 1024

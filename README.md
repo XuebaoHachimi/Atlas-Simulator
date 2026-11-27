@@ -1,4 +1,4 @@
-# Azki Simulator
+# Atlas Simulator
 
 [English](README.en.md) · [构建说明](docs/BUILDING.md) · [GPL-2.0](LICENSE)
 
@@ -28,7 +28,7 @@ XRing 当前支持 O62M 3.1.115 完整 OTA。创建“XRing 手表（O62M）”�
 需要 **Apple Silicon、macOS 15 或更高版本**。安装包内置解释器和模拟核心，使用时无需安装 Python、Homebrew 或开发工具。
 
 1. 在 [Releases](https://github.com/AzumaChiaki/Azki-Simulator/releases/latest) 中下载 `.dmg` 安装包；其余源码包为可选下载。
-2. 打开 DMG，把 **Azki Simulator** 拖入 **Applications**。
+2. 打开 DMG，把 **Atlas Simulator** 拖入 **Applications**。
 3. 在应用中导入自己有权使用的固件，然后创建实例、选择固件版本并启动。
 
 开源仓库和自动构建产物**不包含手环 OTA 固件、真实设备身份、测试实例或个人日志**。固件由用户本地导入，不会提交回仓库。请保留实例数据；应用在版本切换时保留上一份存储快照。

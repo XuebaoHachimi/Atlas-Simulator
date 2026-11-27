@@ -284,7 +284,7 @@ firmware or establish display/algorithm/lifecycle acceptance.
 
 ## Isolated development application data
 
-A development bundle ID with the prefix `com.azki.AzkiSimulator.development.`
+A development bundle ID with the prefix `com.hachimi.atlas.simulator.development.`
 can use `AZKI_SIMULATOR_DEVELOPMENT_DATA_ROOT` to select an existing, absolute,
 owned 0700 directory. Every path component must be a real directory, not a
 symlink. Invalid explicit roots stop startup. Production bundles ignore this

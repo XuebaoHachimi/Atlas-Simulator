@@ -40,7 +40,7 @@ def parser():
         item.add_argument("source")
         if name == "import":
             item.add_argument("--model")
-    entries = group("instance", "Manage CLI and Azki Simulator instances")
+    entries = group("instance", "Manage CLI and Atlas Simulator instances")
     item = entries.add_parser("create")
     item.add_argument("alias")
     item.add_argument("--profile", required=True)

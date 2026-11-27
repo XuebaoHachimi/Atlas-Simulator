@@ -489,16 +489,16 @@ class Simulator:
                         raise AtlasError("instance_changed", "Instance alias changed during launch. Retry up")
                     record = instance.get("app_record", {})
                     if record.get("bluetoothMode") == "esp32":
-                        raise AtlasError("esp32_mode", "This instance is bound to ESP32 hardware. Start it in Azki Simulator")
+                        raise AtlasError("esp32_mode", "This instance is bound to ESP32 hardware. Start it in Atlas Simulator")
                     profile = profile or instance["profile"]
                     if not profile:
-                        raise AtlasError("profile_required", "Pass --profile or select firmware in Azki Simulator first", exit_code=2)
+                        raise AtlasError("profile_required", "Pass --profile or select firmware in Atlas Simulator first", exit_code=2)
                     occupancy = InstanceOccupancy(env.library, instance["uuid"])
                     leases.enter_context(occupancy.lease(create=True))
                     with occupancy.lock() as held:
                         held.require_idle(process_identity)
                     if any(item["instance_id"] == instance["uuid"] for item in scan_gui_sessions(env.library, records, data)):
-                        raise AtlasError("instance_busy", "This instance is running in Azki Simulator")
+                        raise AtlasError("instance_busy", "This instance is running in Atlas Simulator")
             return self._launch(name, instance, profile, deadline, gdb, gdb_port, gdb_wait, env, occupancy,
                                 skip_oobe, virtual_serial, virtual_address, profile_override=profile_override)
 

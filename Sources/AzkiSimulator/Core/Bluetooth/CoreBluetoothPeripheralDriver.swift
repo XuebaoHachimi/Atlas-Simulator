@@ -26,7 +26,7 @@ import Foundation
             throw BluetoothAdapterError.unavailable("此应用缺少蓝牙权限说明，请使用更新后的开发版本")
         }
         guard CBManager.authorization != .denied, CBManager.authorization != .restricted else {
-            throw BluetoothAdapterError.unavailable("蓝牙权限已被拒绝，请在系统设置的隐私与安全性中允许 Azki Simulator 使用蓝牙")
+            throw BluetoothAdapterError.unavailable("蓝牙权限已被拒绝，请在系统设置的隐私与安全性中允许 Atlas Simulator 使用蓝牙")
         }
         // Main queue makes delegate delivery serial with the @MainActor adapter.
         // macOS may show its standard Bluetooth permission prompt here.

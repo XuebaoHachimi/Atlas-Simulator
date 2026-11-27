@@ -10,7 +10,7 @@ case "$configuration" in debug|release) ;; *) echo 'Choose debug or release.' >&
 output="$(azki_dist_output)"
 version="$(tr -d '\n\r' < "$root/VERSION")"
 number="$(tr -d '\n\r' < "$root/BUILD_NUMBER")"
-name="Azki-Simulator-$version-build$number-$configuration"
+name="Atlas-Simulator-$version-build$number-$configuration"
 azki_temporary_work
 # Everything is produced inside the disposable work directory first; dist is
 # only touched at the final commit below, so a failed build never disturbs
@@ -29,7 +29,8 @@ COPYFILE_DISABLE=1 /usr/bin/tar -czf "$azki_work/source.tar.gz" -C "$root" \
   Package.swift VERSION BUILD_NUMBER LICENSE README.md README.en.md docs Assets Sources engine scripts .github .gitignore
 mv -- "$azki_work/engine-sources.tar.gz" "$stage/$name-engine-sources.tar.gz"
 mv -- "$azki_work/source.tar.gz" "$stage/$name-source.tar.gz"
-# Commit point: the whole build succeeded, so replace dist atomically-ish.
+# Publish only after the app and source archives have been built.
 find "$output" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-for item in "$stage"/*; do mv -- "$item" "$output/"; done
-printf '\nApp: %s\n' "$output/Azki Simulator.app"
+azki_publish_app "$stage/Atlas Simulator.app" "$output/Atlas Simulator.app"
+for item in "$stage"/*.tar.gz; do mv -- "$item" "$output/"; done
+printf '\nApp: %s\n' "$output/Atlas Simulator.app"

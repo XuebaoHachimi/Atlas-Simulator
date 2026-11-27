@@ -116,9 +116,9 @@ jobs:
 
           SHA-256: \`$checksum\`
 
-          打开 DMG，把 Azki Simulator 拖到「应用程序」。需要 Apple Silicon 与 macOS 15 或更高版本。安装包未经 Developer ID 签名和 Apple 公证，首次打开时请通过系统提供的单个应用打开方式确认。
+          打开 DMG，把 Atlas Simulator 拖到「应用程序」。需要 Apple Silicon 与 macOS 15 或更高版本。安装包未经 Developer ID 签名和 Apple 公证，首次打开时请通过系统提供的单个应用打开方式确认。
 
-          Open the DMG and drag Azki Simulator to Applications. Requires Apple Silicon and macOS 15 or later. The package is not Developer ID signed or notarized.
+          Open the DMG and drag Atlas Simulator to Applications. Requires Apple Silicon and macOS 15 or later. The package is not Developer ID signed or notarized.
 
           其余 \`*-source.tar.gz\` / \`*-engine-sources.tar.gz\` 是 GPL 要求随附的对应源码，普通用户无需下载。
           The \`*-source.tar.gz\` archives are the GPL corresponding sources and are optional.
@@ -131,12 +131,12 @@ jobs:
             gh release edit "$TAG" --notes-file notes.md
           else
             gh release create "$TAG" --draft --target "$GITHUB_SHA" \
-              --title "Azki Simulator $VERSION (build $NUMBER)" --notes-file notes.md
+              --title "Atlas Simulator $VERSION (build $NUMBER)" --notes-file notes.md
             gh release upload "$TAG" "${dmg[0]}" "${sources[@]}"
             gh release edit "$TAG" --draft=false --latest
           fi
           {
-            echo "### Azki Simulator $VERSION (build $NUMBER)"
+            echo "### Atlas Simulator $VERSION (build $NUMBER)"
             echo
             echo "DMG: https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$dmg_name"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -3,9 +3,9 @@ import Darwin
 
 /// Signed local development copies can use their own bundle identity without
 /// sharing instance metadata or accepted guest revisions with the user's app.
-/// The production identifier keeps the existing on-disk locations unchanged.
 nonisolated enum SimulatorDataLocations {
     static let developmentDataRootVariable = "AZKI_SIMULATOR_DEVELOPMENT_DATA_ROOT"
+    private static let productionIdentifier = "com.hachimi.atlas.simulator"
 
     struct Locations: Equatable, Sendable {
         let instanceRoot: URL
@@ -33,7 +33,7 @@ nonisolated enum SimulatorDataLocations {
     }
 
     static func developmentNamespace(bundleIdentifier: String?) -> String? {
-        let prefix = "com.azki.AzkiSimulator.development."
+        let prefix = productionIdentifier + ".development."
         guard let bundleIdentifier, bundleIdentifier.hasPrefix(prefix) else { return nil }
         let suffix = bundleIdentifier.dropFirst(prefix.count)
         guard !suffix.isEmpty, suffix.count <= 64,
@@ -72,10 +72,10 @@ nonisolated enum SimulatorDataLocations {
                              appSupportRoot: root,
                              isolatedDevelopment: true)
         }
-        let root = applicationSupport.appendingPathComponent(namespace ?? "com.azki.AzkiSimulator", isDirectory: true)
+        let root = applicationSupport.appendingPathComponent(namespace ?? productionIdentifier, isDirectory: true)
         return Locations(
             instanceRoot: applicationSupport.appendingPathComponent(namespace.map { $0 + "/Instances" }
-                                                                    ?? "AzkiSimulator/Instances", isDirectory: true),
+                                                                    ?? "AtlasSimulator/Instances", isDirectory: true),
             firmwareRoot: root.appendingPathComponent("FirmwareLibrary", isDirectory: true),
             appSupportRoot: root,
             isolatedDevelopment: false)

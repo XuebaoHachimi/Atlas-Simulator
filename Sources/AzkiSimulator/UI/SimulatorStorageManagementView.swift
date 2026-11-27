@@ -142,7 +142,7 @@ import SwiftUI
                          : "卷可用空间暂不可读")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text("统计 Azki Simulator 自己的实例、快照、固件库和临时会话。")
+                    Text("统计 Atlas Simulator 自己的实例、快照、固件库和临时会话。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

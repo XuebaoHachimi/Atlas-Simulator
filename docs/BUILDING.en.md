@@ -1,4 +1,4 @@
-# Building Azki Simulator
+# Building Atlas Simulator
 
 [简体中文](BUILDING.md) · [Home](../README.en.md)
 
@@ -19,7 +19,7 @@ Every build puts its final artifacts directly in the repository's `dist/` direct
 ./scripts/build.sh debug
 ```
 
-The application is `dist/Azki Simulator.app`, accompanied by matching source archives. Use `./scripts/build.sh release` for Release. Both commands build the complete engine from source without firmware. Do not use a bare `swift build`, which leaves `.build` behind. With an existing complete engine, `AZKI_BUILD_CONFIGURATION=debug ./scripts/build-app.sh /absolute/path/Engine` packages just the app, still exclusively into `dist/`.
+The application is `dist/Atlas Simulator.app`, accompanied by matching source archives. Use `./scripts/build.sh release` for Release. Both commands build the complete engine from source without firmware. Do not use a bare `swift build`, which leaves `.build` behind. With an existing complete engine, `AZKI_BUILD_CONFIGURATION=debug ./scripts/build-app.sh /absolute/path/Engine` packages just the app, still exclusively into `dist/`.
 
 Custom final output directories are not supported. Move or clean an existing artifact before rebuilding; scripts do not silently overwrite it.
 
@@ -46,7 +46,7 @@ Reuse `build/` for downloads and compilation caches when supported by the select
 
 ## Outputs
 
-- `Azki Simulator.app`: the runnable native application.
+- `Atlas Simulator.app`: the runnable native application.
 - `*-debug-source.tar.gz` / `*-release-source.tar.gz`: project source for Debug / Release builds.
 - `*-debug-engine-sources.tar.gz` / `*-release-engine-sources.tar.gz`: corresponding engine/dependency sources and licenses.
 - `*-unsigned.dmg`: the native application and an Applications shortcut.

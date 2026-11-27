@@ -7,7 +7,7 @@ struct AzkiSimulatorApp: App {
     @State private var library = SimulatorInstanceLibrary(maximumRuntimeSeconds: StandaloneRunLimits.unlimited)
 
     var body: some Scene {
-        Window("Azki Simulator", id: "main") {
+        Window("Atlas Simulator", id: "main") {
             SimulatorInstanceManagerView(library: library)
                 .onAppear { delegate.library = library }
         }

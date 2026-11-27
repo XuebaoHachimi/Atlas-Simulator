@@ -1,6 +1,6 @@
 # Atlas Simulator CLI 与 Python SDK
 
-`atlas-sim` 面向本机模拟器自动化。源码位于 `tools/atlas-sim/`，Python SDK 只依赖标准库。macOS 上的运行、持久化和 APFS 快照由 Azki Simulator Runtime 与已安装的 Engine 提供。
+`atlas-sim` 面向本机模拟器自动化。源码位于 `tools/atlas-sim/`，Python SDK 只依赖标准库。macOS 上的运行、持久化和 APFS 快照由 Atlas Simulator Runtime 与已安装的 Engine 提供。
 
 ```sh
 SIM=./tools/atlas-sim/bin/atlas-sim
@@ -11,9 +11,9 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 
 | 环境变量 | 默认值 |
 | --- | --- |
-| `ATLAS_SIM_ENGINE` | `/Applications/Azki Simulator.app/Contents/Resources/Engine` |
-| `ATLAS_SIM_LIBRARY` | `~/Library/Application Support/com.azki.AzkiSimulator/FirmwareLibrary` |
-| `ATLAS_SIM_APP_INSTANCES` | `~/Library/Application Support/AzkiSimulator/Instances`，可指定目录或 `instances.json` |
+| `ATLAS_SIM_ENGINE` | 优先 `/Applications/Atlas Simulator.app/Contents/Resources/Engine`，目录不存在时回退到 `/Applications/Azki Simulator.app/Contents/Resources/Engine`。设置此变量可覆盖自动探测。 |
+| `ATLAS_SIM_LIBRARY` | `~/Library/Application Support/com.hachimi.atlas.simulator/FirmwareLibrary` |
+| `ATLAS_SIM_APP_INSTANCES` | `~/Library/Application Support/AtlasSimulator/Instances`，可指定目录或 `instances.json` |
 | `ATLAS_SIM_RUNTIME` | 当前仓库的 `Sources/AzkiSimulator/Runtime/azki-simulator.py` |
 | `ATLAS_SIM_HOME` | `~/.atlas-sim` |
 

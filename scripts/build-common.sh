@@ -30,3 +30,14 @@ azki_cleanup_work() {
     /private/tmp/azki-build.*) rm -rf -- "$azki_work" ;;
   esac
 }
+
+azki_publish_app() {
+  local source_app="$1" destination="$2"
+  # Copy the bundle without carrying extended attributes into the output directory.
+  if /usr/bin/ditto --norsrc --noextattr --noqtn "$source_app" "$destination" &&
+     /usr/bin/codesign --verify --deep --strict "$destination"; then
+    return 0
+  fi
+  rm -rf -- "$destination"
+  return 1
+}

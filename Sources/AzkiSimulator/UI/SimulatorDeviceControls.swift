@@ -143,7 +143,7 @@ import SwiftUI
         .onChange(of: runtime.resetEpoch) { _, _ in
             uiError = nil; inlineHint = nil; showingPackageReport = true
         }
-        .alert(instanceName ?? "Azki Simulator", isPresented: Binding(get: { uiError != nil }, set: { if !$0 { uiError = nil } })) {
+        .alert(instanceName ?? "Atlas Simulator", isPresented: Binding(get: { uiError != nil }, set: { if !$0 { uiError = nil } })) {
             Button("好") { uiError = nil }
         } message: { Text(uiError ?? "") }
         .alert("卸载应用？", isPresented: Binding(get: { uninstallCandidate != nil }, set: { if !$0 { uninstallCandidate = nil } })) {

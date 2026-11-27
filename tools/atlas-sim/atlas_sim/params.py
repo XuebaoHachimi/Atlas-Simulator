@@ -37,7 +37,7 @@ def parameters(simulator, target, *, key=None, value=None, live=False):
 
 def _parameters(env, instance_id, profile, key, value, session):
     if not profile:
-        raise AtlasError("profile_required", "Select firmware in Azki Simulator before reading instance parameters")
+        raise AtlasError("profile_required", "Select firmware in Atlas Simulator before reading instance parameters")
     args = ["--instance-id", instance_id, "--profile-id", profile]
     if session is not None:
         args += ["--session", session]

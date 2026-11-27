@@ -1,4 +1,4 @@
-# 构建 Azki Simulator
+# 构建 Atlas Simulator
 
 [English](BUILDING.en.md) · [返回首页](../README.md)
 
@@ -19,7 +19,7 @@
 ./scripts/build.sh debug
 ```
 
-输出应用为 `dist/Azki Simulator.app`，同时输出匹配的源码包。Release 使用 `./scripts/build.sh release`。这两个命令从源码构建完整引擎，不内置固件。不要直接运行会留下 `.build` 的裸 `swift build`。如已另行准备完整引擎，可用 `AZKI_BUILD_CONFIGURATION=debug ./scripts/build-app.sh /绝对路径/Engine` 仅打包应用；最终应用仍只输出到 `dist/`。
+输出应用为 `dist/Atlas Simulator.app`，同时输出匹配的源码包。Release 使用 `./scripts/build.sh release`。这两个命令从源码构建完整引擎，不内置固件。不要直接运行会留下 `.build` 的裸 `swift build`。如已另行准备完整引擎，可用 `AZKI_BUILD_CONFIGURATION=debug ./scripts/build-app.sh /绝对路径/Engine` 仅打包应用；最终应用仍只输出到 `dist/`。
 
 不允许自定义最终输出目录。同名产物存在时，先移走或清理旧产物，脚本不会静默覆盖。
 
@@ -46,7 +46,7 @@ export PATH="$(brew --prefix python@3.12)/libexec/bin:$PATH"
 
 ## 产物
 
-- `Azki Simulator.app`：可直接运行的原生应用。
+- `Atlas Simulator.app`：可直接运行的原生应用。
 - `*-debug-source.tar.gz` / `*-release-source.tar.gz`：Debug / Release 构建的项目源码。
 - `*-debug-engine-sources.tar.gz` / `*-release-engine-sources.tar.gz`：对应引擎、依赖源码及许可证。
 - `*-unsigned.dmg`：原生应用和 Applications 快捷方式。

@@ -8,7 +8,7 @@ test "$#" -le 1 || { echo "Usage: $0 [dist]" >&2; exit 2; }
 output="$(azki_dist_output "${1:-$root/dist}")"
 version="$(tr -d '\n\r' < "$root/VERSION")"
 number="$(tr -d '\n\r' < "$root/BUILD_NUMBER")"
-name="Azki-Simulator-$version-build$number-arm64-unsigned"
+name="Atlas-Simulator-$version-build$number-arm64-unsigned"
 for target in "$output/$name.dmg" "$output/$name-engine-sources.tar.gz" "$output/$name-source.tar.gz"; do
   test ! -e "$target" || { echo "Output exists: $target; move or clean it first." >&2; exit 2; }
 done
@@ -16,11 +16,11 @@ azki_temporary_work
 work="$azki_work"
 "$root/scripts/build.sh" release
 mkdir -p "$work/volume"
-/usr/bin/ditto "$output/Azki Simulator.app" "$work/volume/Azki Simulator.app"
+/usr/bin/ditto "$output/Atlas Simulator.app" "$work/volume/Atlas Simulator.app"
 ln -s /Applications "$work/volume/Applications"
-/usr/bin/hdiutil create -volname 'Azki Simulator' -srcfolder "$work/volume" \
+/usr/bin/hdiutil create -volname 'Atlas Simulator' -srcfolder "$work/volume" \
   -format UDZO "$work/$name.dmg"
 mv -- "$work/$name.dmg" "$output/$name.dmg"
-mv -- "$output/Azki-Simulator-$version-build$number-release-source.tar.gz" "$output/$name-source.tar.gz"
-mv -- "$output/Azki-Simulator-$version-build$number-release-engine-sources.tar.gz" "$output/$name-engine-sources.tar.gz"
+mv -- "$output/Atlas-Simulator-$version-build$number-release-source.tar.gz" "$output/$name-source.tar.gz"
+mv -- "$output/Atlas-Simulator-$version-build$number-release-engine-sources.tar.gz" "$output/$name-engine-sources.tar.gz"
 printf '\nDMG: %s\n' "$output/$name.dmg"
