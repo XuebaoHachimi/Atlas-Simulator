@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
-base=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+self=$0
+while [ -L "$self" ]; do
+    dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+    link=$(readlink -- "$self")
+    case "$link" in /*) self=$link ;; *) self="$dir/$link" ;; esac
+done
+base=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
 engine=${ATLAS_SIM_ENGINE:-/Applications/Azki Simulator.app/Contents/Resources/Engine}
 python="$engine/python/bin/python3.12"
 if [ ! -x "$python" ]; then
