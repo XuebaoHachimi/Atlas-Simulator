@@ -30,7 +30,7 @@ import uuid
 from .instance_storage import (InstanceStorage, MAX_REVISIONS, SNAPSHOT_NAME, _clone_file, _erased_sample_ok,
                                _sync_dir, erased_sha256, erased_template, clonefile_supported)
 from .maintenance import (ATL_CONTAINER, REVISION, _committed, _head_name, _read_json, atlas_owner, cleanup_sessions,
-                          remove_tree, reset_instance)
+                          instance_owner_active, remove_tree, reset_instance)
 
 DEFAULT_KEEP = 4
 SESSION_PREFIXES = ("azki-b-", "azki-sim-")
@@ -252,6 +252,9 @@ def _sessions(tmp_root, library_root, owned_ids):
             continue
         size, files, newest, unsafe = _tree_size(session / "instance-data")
         state, _ = session_state(path)
+        if state != "running" and instance_owner_active(library_root / "instances" / identifier,
+                                                       session_only=session):
+            state = "running"
         result[identifier].append({"path": str(path), "bytes": size, "files": files,
                                    "state": state, "unsafe": unsafe})
     return result
@@ -284,6 +287,7 @@ def _instance_report(library_root, identifier, folder, sessions_for_id):
     if not storage.is_dir():
         return entry
     entry["busy"] = (_lock_state(storage, readonly=True) == "busy"
+                     or instance_owner_active(folder)
                      or any(item["state"] == "running" for item in sessions_for_id))
     entry["pending"] = (storage / "pending.json").exists()
     head = _head_name(storage)
@@ -392,24 +396,26 @@ def _replace_with_clone(source, target, expected_size):
 
 def _maintain_instance(root, identifier, storage, *, keep, prune, dedupe, dry_run, stats):
     root = Path(root)
-    if (storage / "pending.json").exists():
-        # A run is either still live (its session images are outside this
-        # lock) or was not settled by reset_instance. Never rewrite/prune the
-        # committed history that its rollback may still name.
-        stats["skipped"].append({"instanceID": identifier, "reason": "unsettled-run"})
-        return
     if _lock_state(storage, readonly=dry_run) == "busy":
         stats["skipped"].append({"instanceID": identifier, "reason": "running"})
         return
     store = None
     try:
+        if not dry_run:
+            store = InstanceStorage(storage)
+        if instance_owner_active(storage.parent):
+            stats["skipped"].append({"instanceID": identifier, "reason": "running"})
+            return
+        # Recheck under the same lock as prepare and marker publication.
+        if os.path.lexists(storage / "pending.json"):
+            stats["skipped"].append({"instanceID": identifier, "reason": "unsettled-run"})
+            return
         if dry_run:
             head_name = _head_name(storage)
             if head_name is None:
                 stats["skipped"].append({"instanceID": identifier, "reason": "no-committed-head"})
                 return
         else:
-            store = InstanceStorage(storage)
             head = store.head()
             if head is None:
                 stats["skipped"].append({"instanceID": identifier, "reason": "no-committed-head"})

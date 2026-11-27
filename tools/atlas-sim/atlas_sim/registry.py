@@ -66,6 +66,11 @@ class Registry:
                 raise AtlasError("invalid_registry", "Registry synchronization baseline is invalid")
         if not isinstance(value.setdefault("deleted_app_ids", {}), dict):
             raise AtlasError("invalid_registry", "Registry deletion history is invalid")
+        if not isinstance(value.setdefault("app_scopes", {}), dict):
+            raise AtlasError("invalid_registry", "Registry App scope mapping is invalid")
+        for row in value["instances"].values():
+            if row["uuid"] in value["synced_app_ids"]:
+                row.setdefault("app_sync", "synced")
         return value
 
     @contextmanager

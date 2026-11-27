@@ -285,7 +285,7 @@ def bundled_action(args):
                         instance_id=getattr(args, "instance_id", None))
     if args.action == "instance-reset":
         from azki_simulator.maintenance import reset_instance
-        return reset_instance(args.library_root, args.instance_id)
+        return reset_instance(args.library_root, args.instance_id, allow_parent_reservation=True)
     if args.action == "sessions-cleanup":
         from azki_simulator.maintenance import cleanup_sessions
         return cleanup_sessions(args.library_root, args.tmp_root)

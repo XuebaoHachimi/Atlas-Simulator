@@ -1,3 +1,4 @@
+from dataclasses import replace
 import fcntl
 import json
 import os
@@ -18,7 +19,7 @@ from atlas_sim import AtlasError, write_json
 from atlas_sim import cli, params
 from atlas_sim.app_store import APPLE_EPOCH, MAX_BYTES, AppStore, FILENAME, _Transaction
 from atlas_sim.ownership import InstanceOccupancy
-from atlas_sim.session import process_identity
+from atlas_sim.session import Simulator, process_identity
 
 PROFILE = "miwear.watch.q66@1.2.0"
 OTHER_PROFILE = "miwear.watch.q66@1.2.1"
@@ -45,8 +46,12 @@ class AppFixture(unittest.TestCase):
         return identifier
 
     def invoke(self, *args):
+        return self.invoke_on(self.sim, *args)
+
+    @staticmethod
+    def invoke_on(sim, *args):
         parsed = cli.parser().parse_args(cli._global_options(list(args)))
-        return cli.run(self.sim, parsed)
+        return cli.run(sim, parsed)
 
     def real_cli(self, *args, separate_home=False):
         environ = {**os.environ, "ATLAS_SIM_APP_INSTANCES": str(self.store.root),
@@ -60,12 +65,12 @@ class AppFixture(unittest.TestCase):
 class AppStoreTests(AppFixture):
     def test_records_round_trip_every_optional_field_without_clobbering(self):
         identity = {"serial": "AZKI-112233", "address": "02:11:22:33:44:55"}
-        key = self.record(skipOOBE=False, selectedProfileID="", bluetoothMode="esp32",
+        key = self.record(skipOOBE=False, selectedProfileID=None, bluetoothMode="esp32",
                           esp32Port="/dev/cu.usbserial-123", virtualIdentity=identity)
         other = self.record(name="并存 实例", selectedProfileID=None)
         before = self.store.read()
         self.assertEqual(before[key], {
-            "id": key.upper(), "name": "客厅 手环", "model": MODEL, "selectedProfileID": "",
+            "id": key.upper(), "name": "客厅 手环", "model": MODEL, "selectedProfileID": None,
             "createdAt": 813025123.9876543, "skipOOBE": False, "bluetoothMode": "esp32",
             "esp32Port": "/dev/cu.usbserial-123", "virtualIdentity": identity})
         with self.store.locked() as transaction:
@@ -82,6 +87,28 @@ class AppStoreTests(AppFixture):
     def test_missing_store_is_empty_and_read_does_not_create_it(self):
         self.assertEqual(self.store.read(), {})
         self.assertFalse(self.store.root.exists())
+
+    def test_selected_profile_may_be_omitted_or_null_but_never_empty(self):
+        key = self.record(selectedProfileID=None)
+        omitted = str(uuid.uuid4())
+        with self.store.locked() as tx:
+            tx.apply({omitted: {"name": "未选固件", "model": MODEL, "createdAt": 813025123.123}})
+        records = self.store.read()
+        self.assertIsNone(records[key]["selectedProfileID"])
+        self.assertNotIn("selectedProfileID", records[omitted])
+        filename = self.store.root / FILENAME
+        previous = filename.read_bytes()
+        with self.assertRaisesRegex(AtlasError, "Invalid selected firmware"):
+            with self.store.locked() as tx:
+                tx.apply({key: {"selectedProfileID": ""}})
+        self.assertEqual(filename.read_bytes(), previous)
+        document = json.loads(previous)
+        document["records"][0]["selectedProfileID"] = ""
+        write_json(filename, document)
+        malformed = filename.read_bytes()
+        with self.assertRaisesRegex(AtlasError, "Invalid selected firmware"):
+            self.store.read()
+        self.assertEqual(filename.read_bytes(), malformed)
 
     def test_refuses_intermediate_links_and_insecure_roots(self):
         target = self.root / "target"
@@ -214,7 +241,7 @@ class SynchronizationTests(AppFixture):
         self.assertNotIn(local["uuid"], self.store.read())
         synced = self.invoke("instance", "sync")["instances"]
         self.assertEqual({row["source"] for row in synced}, {"synced"})
-        self.assertEqual(self.sim.registry.read()["synced_app_ids"], [app_id, local["uuid"]])
+        self.assertEqual(self.sim.instances.state(self.sim.registry.read())["synced_app_ids"], [app_id, local["uuid"]])
         self.assertEqual(self.sim.registry.instance(app_id)["display_name"], "客厅 手环")
         with self.store.locked() as store:
             store.apply({app_id: {"name": "电视柜 手环", "bluetoothMode": "esp32", "selectedProfileID": None}})
@@ -276,9 +303,92 @@ class SynchronizationTests(AppFixture):
             with self.assertRaises(OSError):
                 self.invoke("instance", "delete", "待重试 设备")
         self.assertNotIn(identifier, self.store.read())
-        self.assertTrue(self.sim.registry.read()["deleted_app_ids"][identifier]["pending"])
+        self.assertTrue(self.sim.instances.state(self.sim.registry.read())["deleted_app_ids"][identifier]["pending"])
         self.assertEqual(self.invoke("instance", "delete", "待重试 设备")["status"], "deleted")
-        self.assertFalse(self.sim.registry.read()["deleted_app_ids"][identifier]["pending"])
+        self.assertFalse(self.sim.instances.state(self.sim.registry.read())["deleted_app_ids"][identifier]["pending"])
+
+    def test_library_only_override_never_opens_production_store(self):
+        prod_library = self.root / "production-library"
+        env = {**os.environ, "ATLAS_SIM_HOME": str(self.sim.env.home), "ATLAS_SIM_LIBRARY": str(self.sim.env.library)}
+        env.pop("ATLAS_SIM_APP_INSTANCES", None)
+        with patch("atlas_sim.env.DEFAULT_LIBRARY", prod_library), \
+             patch("atlas_sim.app_store.DEFAULT_ROOT", self.store.root), patch.dict(os.environ, env, clear=True):
+            production = Simulator(replace(self.sim.env, library=prod_library))
+            record = self.invoke_on(production, "instance", "create", "production", "--profile", PROFILE)
+            before = (self.store.root / FILENAME).read_bytes()
+            disk = InstanceOccupancy(prod_library, record["uuid"])
+            with disk.lock(create=True):
+                write_json(disk.storage / "pending.json", {"sessionRoot": "/live"})
+            with patch.object(AppStore, "locked", side_effect=AssertionError("opened production App store")):
+                isolated = Simulator()
+                self.assertIsNone(isolated.app_store)
+                self.assertEqual(self.invoke_on(isolated, "instance", "list")["instances"], [])
+                with self.assertRaises(AtlasError) as error:
+                    self.invoke_on(isolated, "instance", "delete", record["uuid"])
+                self.assertEqual(error.exception.code, "instance_not_found")
+                with self.assertRaises(AtlasError) as error:
+                    self.invoke_on(isolated, "instance", "sync")
+                self.assertEqual(error.exception.code, "app_store_disabled")
+                local = self.invoke_on(isolated, "instance", "create", "local", "--profile", PROFILE)
+                self.assertEqual(local["source"], "cli")
+            self.assertEqual((self.store.root / FILENAME).read_bytes(), before)
+            self.assertTrue((disk.storage / "pending.json").exists())
+            self.assertEqual(production.registry.instance("production")["uuid"], record["uuid"])
+
+    def test_sync_baseline_is_independent_when_switching_to_empty_or_other_tables(self):
+        identifier = self.record(name="原有 名称")
+        self.invoke("instance", "sync")
+        original = self.sim.registry.instance(identifier)
+        second_store = AppStore(self.root / "other-app")
+        second = Simulator(self.sim.env, second_store)
+        self.assertEqual(self.invoke_on(second, "instance", "sync")["instances"], [])
+        self.assertEqual(self.sim.registry.instance(identifier), original)
+        self.assertEqual(second_store.read(), {})
+        other = self.invoke_on(second, "instance", "create", "other", "--profile", PROFILE)
+        self.assertEqual(set(second_store.read()), {other["uuid"]})
+        self.assertEqual([row["uuid"] for row in self.invoke("instance", "sync")["instances"]], [identifier])
+        self.assertEqual(self.sim.instances.state(self.sim.registry.read())["synced_app_ids"], [identifier])
+        self.assertEqual(second.instances.state(self.sim.registry.read())["synced_app_ids"], [other["uuid"]])
+        with self.store.locked() as tx:
+            tx.apply({identifier: None})
+        self.assertEqual(self.invoke("instance", "sync")["instances"], [])
+        self.assertEqual(second.registry.instance("other")["uuid"], other["uuid"])
+
+    def test_existing_app_pair_refuses_delete_from_different_library(self):
+        identifier = self.record()
+        self.invoke("instance", "sync")
+        occupied = InstanceOccupancy(self.sim.env.library, identifier)
+        with occupied.lock(create=True):
+            write_json(occupied.storage / "pending.json", {"sessionRoot": "/live"})
+        wrong = Simulator(replace(self.sim.env, library=self.root / "other-library"), self.store)
+        for simulator, code in ((wrong, "app_scope_mismatch"), (self.sim, "instance_busy")):
+            with self.assertRaises(AtlasError) as error:
+                self.invoke_on(simulator, "instance", "delete", identifier)
+            self.assertEqual(error.exception.code, code)
+        self.assertIn(identifier, self.store.read())
+        self.assertFalse(wrong.env.library.exists())
+
+    def test_legacy_unscoped_baseline_does_not_delete_or_export_an_alias_into_an_empty_table(self):
+        identity = self.sim.registry.create("legacy", PROFILE)["uuid"]
+        with self.sim.registry.edit() as data:
+            data["synced_app_ids"].append(identity)
+        self.assertEqual(self.invoke("instance", "sync")["instances"], [])
+        self.assertEqual(self.sim.registry.instance("legacy")["uuid"], identity)
+        self.assertEqual(self.store.read(), {})
+
+    def test_sync_rechecks_occupancy_before_deleting_republished_tombstone(self):
+        identifier = self.record()
+        original = self.store.read()[identifier]
+        self.invoke("instance", "delete", identifier)
+        with self.store.locked() as tx:
+            tx.apply({identifier: original})
+        occupancy = InstanceOccupancy(self.sim.env.library, identifier)
+        with occupancy.lock(create=True):
+            write_json(occupancy.storage / "pending.json", {"sessionRoot": "/live"})
+        with self.assertRaises(AtlasError) as error:
+            self.invoke("instance", "sync")
+        self.assertEqual(error.exception.code, "instance_busy")
+        self.assertEqual(self.store.read(), {identifier: original})
 
 
 class OccupancyAndBootTests(AppFixture):
@@ -387,8 +497,8 @@ class OccupancyAndBootTests(AppFixture):
                          ["FROM-APP", "FROM-FILE", "FROM-FILE", "FROM-CLI"])
         self.assertTrue(all(args[args.index("--instance-id") + 1] == identifier for args in selected))
 
-    def test_empty_app_profile_requires_explicit_profile_and_esp32_always_refuses(self):
-        identifier = self.record(selectedProfileID="")
+    def test_unselected_app_profile_requires_explicit_profile_and_esp32_always_refuses(self):
+        identifier = self.record(selectedProfileID=None)
         esp32 = self.record(bluetoothMode="esp32", esp32Port="/dev/cu.port")
         with patch("atlas_sim.env.Environment.call", side_effect=AtlasError("preflight", "resolved profile")) as runtime:
             for key, args, code in ((identifier, (), "profile_required"),
@@ -402,10 +512,57 @@ class OccupancyAndBootTests(AppFixture):
             self.assertEqual(runtime.call_args.args, ("instance-parameters", "--instance-id", identifier,
                                                       "--profile-id", OTHER_PROFILE))
 
+    def test_xring_ignores_inherited_identity_and_rejects_explicit_identity_before_claim(self):
+        model = "miwear.watch.o62m"
+        profile = model + "@1.0.0"
+        identity = {"serial": "AZKI-SERIAL", "address": "02:11:22:33:44:55"}
+        identifier = self.record(model=model, selectedProfileID=profile, virtualIdentity=identity, skipOOBE=False)
+        occupancy = InstanceOccupancy(self.sim.env.library, identifier)
+        with patch("atlas_sim.env.Environment.call") as runtime:
+            for override in (("--virtual-serial", identity["serial"]), ("--virtual-address", identity["address"]),
+                             ("--virtual-serial", identity["serial"], "--virtual-address", identity["address"])):
+                with self.subTest(override=override), self.assertRaisesRegex(AtlasError, "XRing O62M"):
+                    self.invoke("up", identifier, *override)
+            runtime.assert_not_called()
+        self.assertFalse(occupancy.root.exists())
+
+        def runtime(action, *args, **kwargs):
+            if action == "instance-parameters":
+                return {"start_options": {"skipOOBE": True}, "model": model}
+            self.assertEqual(action, "prepare-bundled")
+            self.assertIn("--no-skip-oobe", args)
+            self.assertNotIn("--virtual-serial", args)
+            self.assertNotIn("--virtual-address", args)
+            raise AtlasError("verified", "captured XRing arguments")
+
+        with patch("atlas_sim.env.Environment.call", side_effect=runtime), self.assertRaisesRegex(AtlasError, "captured XRing"):
+            self.invoke("up", identifier)
+
+    def test_cross_model_override_refuses_before_claim_but_same_model_version_is_allowed(self):
+        app_id = self.record(selectedProfileID=None)
+        local = self.invoke("instance", "create", "local", "--profile", PROFILE, "--no-sync-app")
+        wrong = "miwear.watch.q66tc@1.2.1"
+        with patch("atlas_sim.env.Environment.call") as runtime, patch.object(InstanceOccupancy, "lease") as lease:
+            for target in (app_id, local["uuid"]):
+                with self.subTest(target=target), self.assertRaises(AtlasError) as error:
+                    self.invoke("up", target, "--profile", wrong)
+                self.assertEqual(error.exception.code, "profile_model_mismatch")
+                self.assertEqual(error.exception.details["instance_model"], MODEL)
+            lease.assert_not_called()
+            runtime.assert_not_called()
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+        with patch("atlas_sim.env.Environment.call", side_effect=[
+                {"start_options": {"skipOOBE": True}, "model": MODEL}, AtlasError("verified", "same model")]) as runtime:
+            with self.assertRaisesRegex(AtlasError, "same model"):
+                self.invoke("up", app_id, "--profile", OTHER_PROFILE)
+        prepared = runtime.call_args.args
+        self.assertEqual(prepared[0], "prepare-bundled")
+        self.assertEqual(prepared[prepared.index("--profile-id") + 1], OTHER_PROFILE)
+
 
 class GuiTests(AppFixture):
-    def gui(self, tag, identifier, *, direct=False, binding=None, status=None, private=True):
-        root = self.root / (("azki-sim-" if direct else "azki-b-") + tag)
+    def gui(self, tag, identifier, *, direct=False, binding=None, status=None, private=True, unlisted=False, bound=True):
+        root = self.root / (("manual-" if unlisted else "azki-sim-" if direct else "azki-b-") + tag)
         if not direct:
             root.mkdir(mode=0o700)
         session = root if direct else root / "session"
@@ -413,7 +570,10 @@ class GuiTests(AppFixture):
         instance_storage = {"instanceID": identifier, "sessionRoot": str(session), "profileID": PROFILE,
                             "libraryRoot": str(self.sim.env.library)}
         instance_storage.update(binding or {})
-        write_json(session / "session.json", {**manifest, "profileID": PROFILE, "instanceStorage": instance_storage})
+        descriptor = {**manifest, "profileID": PROFILE}
+        if bound:
+            descriptor["instanceStorage"] = instance_storage
+        write_json(session / "session.json", descriptor)
         if not private:
             root.chmod(0o755)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -499,6 +659,36 @@ class GuiTests(AppFixture):
         self.assertEqual((rows[owned["id"]]["owner"], rows[owned["id"]]["display_name"]), ("cli", "owned"))
         self.assertEqual((rows[session_id]["owner"], rows[session_id]["borrowed"]), ("app", True))
 
+    def test_discovered_gui_identity_overrides_an_owned_label_on_the_same_session(self):
+        identifier = self.record()
+        directory, session_id, received = self.gui("conflicting-owner", identifier)
+        self.sim.registry.claim_session({"alias": "stale-owned-label", "id": session_id, "borrowed": False,
+                                         "instance_id": identifier, "session": str(directory), "phase": "running"})
+        sessions = self.invoke("ps")["sessions"]
+        self.assertEqual([(item["id"], item["owner"]) for item in sessions], [(session_id, "app")])
+        with self.assertRaises(AtlasError) as error:
+            self.invoke("down", "stale-owned-label")
+        self.assertEqual(error.exception.code, "borrowed_session")
+        self.assertEqual(set(received), {"status"})
+
+    def test_same_name_across_cli_and_gui_is_ambiguous_for_reads_and_lifecycle(self):
+        identifier = self.record(name="desk")
+        _, gui_id, received = self.gui("desk", identifier)
+        cli_id = str(uuid.uuid4())
+        self.sim.registry.claim_session({"alias": "desk", "id": cli_id, "borrowed": False, "instance_id": None,
+                                         "session": str(self.root / "owned"), "phase": "stopped",
+                                         "stopped": {"id": cli_id, "state": "stopped"}})
+        for command in (("status", "desk"), ("down", "desk"), ("reboot", "desk"), ("attach", "desk"),
+                        ("snapshot", "restore", "desk", "base"), ("instance", "delete", "desk"),
+                        ("-s", "desk", "adc", "get")):
+            with self.subTest(command=command), self.assertRaises(AtlasError) as error:
+                self.invoke(*command)
+            self.assertEqual(error.exception.code, "ambiguous_identity")
+            self.assertEqual({item["id"] for item in error.exception.details["candidates"]}, {cli_id, gui_id})
+        self.assertEqual(self.invoke("status", cli_id)["id"], cli_id)
+        self.assertEqual(self.invoke("status", gui_id)["id"], gui_id)
+        self.assertEqual(set(received), {"status"})
+
     def test_auto_attach_is_idempotent_and_coexists_with_synchronized_alias(self):
         identifier = self.record()
         self.invoke("instance", "sync")
@@ -512,6 +702,7 @@ class GuiTests(AppFixture):
         self.assertEqual(self.sim.registry.session(instance["alias"])["id"], session_id)
         self.assertEqual(self.sim.registry.instance(identifier)["uuid"], identifier)
         self.assertEqual(len(self.invoke("ps")["sessions"]), 1)
+        self.assertEqual(self.invoke("status", "客厅 手环")["id"], session_id)
 
     def test_explicit_alias_can_share_instance_uuid_and_detach_removes_only_registration(self):
         identifier = self.record()
@@ -525,6 +716,62 @@ class GuiTests(AppFixture):
         self.assertEqual(self.invoke("status", "客厅 手环")["session"]["id"], session_id)
         self.assertTrue(received)
         self.assertEqual(set(received), {"status"})
+
+    def test_explicit_path_borrows_privately_without_discovery_or_matching_library(self):
+        identifier = self.record()
+        for tag, bound in (("foreign", True), ("legacy", False)):
+            session, session_id, received = self.gui(tag, identifier, direct=True, unlisted=True, bound=bound,
+                                                     binding={"libraryRoot": str(self.root / "other-library")})
+            with self.subTest(tag=tag), patch.object(self.sim, "_discovered", side_effect=AssertionError("discovery called")):
+                item = self.invoke("attach", str(session), "--alias", tag)
+                self.assertTrue(item["borrowed"])
+                self.assertIsNone(item["instance_id"])
+                self.assertEqual(item["id"], session_id)
+            self.assertEqual(self.invoke("status", tag)["id"], session_id)
+            self.assertIn(session_id, {item["id"] for item in self.invoke("ps")["sessions"]})
+            for command in (("down", tag), ("reboot", tag), ("instance", "delete", tag), ("snapshot", "restore", tag, "base")):
+                with self.assertRaises(AtlasError) as error:
+                    self.invoke(*command)
+                self.assertEqual(error.exception.code, "borrowed_session")
+            with self.assertRaises(AtlasError) as error:
+                self.invoke("param", "list", "--instance", tag)
+            self.assertEqual(error.exception.code, "persistent_required")
+            self.assertEqual(self.invoke("detach", tag)["sessionID"], session_id)
+            self.assertEqual(set(received), {"status"})
+        with self.assertRaises(AtlasError) as error:
+            self.invoke("attach", "客厅 手环")
+        self.assertEqual(error.exception.code, "session_not_found")
+
+    def test_explicit_path_authenticates_directory_socket_peer_and_session_id(self):
+        identifier = self.record()
+        private, _, received = self.gui("peer-test", identifier, direct=True, unlisted=True)
+        public, _, _ = self.gui("public", identifier, direct=True, private=False, unlisted=True)
+        mismatch, _, _ = self.gui("wrong-id", identifier, direct=True, unlisted=True, status={"id": str(uuid.uuid4())})
+        for directory, expected in ((public, "unsafe_directory"), (mismatch, "invalid_response")):
+            with self.subTest(directory=directory), self.assertRaises(AtlasError) as error:
+                self.invoke("attach", str(directory))
+            self.assertEqual(error.exception.code, expected)
+        with patch("atlas_sim.client.peer_identity", return_value=(os.getpid(), os.getuid() + 1)):
+            with self.assertRaises(AtlasError) as error:
+                self.invoke("attach", str(private))
+            self.assertEqual(error.exception.code, "peer_identity")
+        self.assertEqual(received, [])
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+
+    def test_explicit_path_can_reborrow_the_same_registered_session_after_switching_libraries(self):
+        identifier = self.record()
+        directory, session_id, _ = self.gui("switch", identifier)
+        attached = self.invoke("attach", "客厅 手环")
+        self.assertEqual(attached["instance_id"], identifier)
+        other = Simulator(replace(self.sim.env, library=self.root / "other-library"),
+                          AppStore(self.root / "other-app"))
+        borrowed = self.invoke_on(other, "attach", str(directory))
+        self.assertEqual(borrowed["id"], session_id)
+        self.assertIsNone(borrowed["instance_id"])
+        self.assertEqual(self.invoke_on(other, "status", borrowed["alias"])["id"], session_id)
+        with self.assertRaises(AtlasError) as error:
+            self.invoke_on(other, "down", borrowed["alias"])
+        self.assertEqual(error.exception.code, "borrowed_session")
 
     def test_restart_replaces_stale_borrowed_handle_without_retargeting_old_session_uuid(self):
         identifier = self.record()

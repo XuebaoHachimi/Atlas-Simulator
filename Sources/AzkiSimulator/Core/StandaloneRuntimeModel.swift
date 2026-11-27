@@ -107,22 +107,32 @@ final class StandaloneRuntimeModel {
     @ObservationIgnored private var confirmedIdentity: String?
     /// Launch-wide cleanup runs independently of catalog and new sessions.
     static var launchCleanup: Task<Void, Never>?
-    var selectedProfileID: String? { didSet {
-        guard oldValue != selectedProfileID else { return }
+    var selectedProfileID: String? {
+        get { appliedProfileID }
+        set { _ = selectProfile(newValue, replacing: appliedProfileID) }
+    }
+    private var appliedProfileID: String? { didSet {
+        guard oldValue != appliedProfileID else { return }
         revision &+= 1
         bundledPrepared = nil
         prepared = nil
         selectedSummary = "尚未准备所选固件"
-        if !applyingDiskSelection { onUserProfileSelection?() }
     } }
-    @ObservationIgnored var onUserProfileSelection: (() -> Void)?
-    @ObservationIgnored private var applyingDiskSelection = false
+    @ObservationIgnored var onUserProfileSelection: ((_ original: String?, _ selected: String?) throws -> Void)?
 
     func applyDiskProfileSelection(_ profileID: String?) {
-        guard selectedProfileID != profileID else { return }
-        applyingDiskSelection = true
-        defer { applyingDiskSelection = false }
-        selectedProfileID = profileID
+        if appliedProfileID != profileID { appliedProfileID = profileID }
+    }
+
+    private func selectProfile(_ profileID: String?, replacing original: String?) -> Bool {
+        guard profileID != original else { return profileID == appliedProfileID }
+        do { try onUserProfileSelection?(original, profileID) }
+        catch {
+            errorMessage = "未能保存固件选择：\(error.localizedDescription)"
+            return false
+        }
+        applyDiskProfileSelection(profileID)
+        return true
     }
     @ObservationIgnored private var prepared: StandalonePreparedSession?
     @ObservationIgnored private var bundledPrepared: BundledPreparedSession?
@@ -179,17 +189,17 @@ final class StandaloneRuntimeModel {
     /// disk is carried across versions. Stopped: just select. Attached to an
     /// external session: detach and select. Running (owned core): stop
     /// (committing the data disk), select, then cold-boot.
-    func switchFirmware(to profileID: String) async {
+    func switchFirmware(to profileID: String, replacing original: String?) async {
         guard !isBorrowedExternalSession, !isInstanceRecordRemoved, profileID != selectedProfileID,
               selectableFirmwareItems.contains(where: { $0.id == profileID }) else { return }
         if !isServing {
+            guard selectProfile(profileID, replacing: original) else { return }
             if runtimeSession.isAttached { runtimeSession.detach() }
-            selectedProfileID = profileID
             statusMessage = "已切换固件；切换固件会保留数据盘"
             return
         }
         guard isServing, !isStopping, await stop() else { return }
-        selectedProfileID = profileID
+        guard selectProfile(profileID, replacing: original) else { return }
         statusMessage = "正在切换固件并重新开机…"
         await continueAfterGuestPower("guest_reboot")
         if isServing { statusMessage = "已切换固件并重新开机，数据盘已保留" }
@@ -205,8 +215,7 @@ final class StandaloneRuntimeModel {
         guard let candidate = selectableFirmwareItems.first(where: { $0.availability.ready }) else {
             return false
         }
-        selectedProfileID = candidate.id
-        return true
+        return selectProfile(candidate.id, replacing: selectedProfileID)
     }
 
     /// Host-initiated cold restart, e.g. to apply firmware settings now.

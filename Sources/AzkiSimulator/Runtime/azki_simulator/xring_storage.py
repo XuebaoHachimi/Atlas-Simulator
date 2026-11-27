@@ -99,13 +99,11 @@ def begin(store, firmware, previous, *, session_root=None):
 
 def prepare(library_root, session_root, instance_id, plan):
     from . import instance_storage as storage
-    from .maintenance import reset_instance
     instance_id = storage._uuid(instance_id)
     session = storage._path(session_root)
     firmware = storage.Firmware(MODEL, plan['profileID'], 0, EMMC_BYTES, KIND)
     firmware.validate()
-    reset_instance(library_root, instance_id)
-    store = storage._open_or_create(storage._instance_root(library_root, instance_id), MODEL)
+    store = storage._prepare_store(library_root, session, instance_id, MODEL)
     try:
         tx = store.begin(firmware, session_root=session)
         work = session / 'instance-data'

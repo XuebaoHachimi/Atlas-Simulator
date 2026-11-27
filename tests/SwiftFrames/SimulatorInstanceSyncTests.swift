@@ -65,6 +65,57 @@ final class SimulatorInstanceSyncTests: XCTestCase {
         XCTAssertEqual(library.instances.map(\.id), [first.id, second.id])
     }
 
+    @MainActor func testSameFieldConflictRetainsLatestRecordAndReportsError() async throws {
+        let root = try root()
+        let store = SimulatorInstanceRecordStore(rootURL: root)
+        let cliStore = SimulatorInstanceRecordStore(rootURL: root)
+        let original = record("原名称")
+        try store.save([original])
+        let library = SimulatorInstanceLibrary(store: store, firmwareRoot: root)
+        let context = try XCTUnwrap(library.instances.first)
+
+        try cliStore.mutate { $0[0].name = "CLI 名称" }
+        let cliStamp = cliStore.currentStamp()
+        XCTAssertThrowsError(try library.rename(original.id, name: "App 名称")) { error in
+            XCTAssertEqual(error as? SimulatorInstanceStoreError, .conflict("实例名称"))
+        }
+        XCTAssertEqual(context.record.name, "CLI 名称")
+        XCTAssertEqual(store.currentStamp(), cliStamp)
+        // A hot refresh must also leave an already-open edit based on its original value.
+        XCTAssertThrowsError(try library.rename(original.id, name: "旧草稿", basedOn: original))
+
+        try cliStore.mutate { $0[0].selectedProfileID = updatedProfile }
+        let profileStamp = cliStore.currentStamp()
+        context.runtime.selectedProfileID = "miwear.watch.q66@3"
+        XCTAssertEqual(context.runtime.selectedProfileID, updatedProfile)
+        XCTAssertTrue(context.runtime.errorMessage?.contains("固件选择") == true)
+        XCTAssertTrue(context.runtime.errorMessage?.contains("冲突") == true)
+        XCTAssertEqual(try store.load().first?.selectedProfileID, updatedProfile)
+        XCTAssertEqual(store.currentStamp(), profileStamp)
+
+        let baseline = context.record
+        let externalPort = "/dev/cu.usbmodem102"
+        try cliStore.mutate { $0[0].esp32Port = externalPort }
+        try await library.setBluetooth(original.id, mode: .esp32, port: "", basedOn: baseline)
+        let latest = try XCTUnwrap(store.load().first)
+        XCTAssertEqual(latest.bluetoothMode, .esp32)
+        XCTAssertEqual(latest.esp32Port, externalPort)
+        XCTAssertEqual(latest.name, "CLI 名称")
+        let newerPort = "/dev/cu.usbmodem104"
+        try cliStore.mutate { $0[0].esp32Port = newerPort }
+        let bluetoothStamp = cliStore.currentStamp()
+        do {
+            try await library.setBluetooth(original.id, mode: .virtual, port: "/dev/cu.usbmodem103", basedOn: latest)
+            XCTFail("旧串口草稿覆盖了 CLI 更新")
+        } catch {
+            XCTAssertEqual(error as? SimulatorInstanceStoreError, .conflict("ESP32 串口"))
+        }
+        let saved = try XCTUnwrap(store.load().first)
+        XCTAssertEqual(saved.bluetoothMode, .esp32)
+        XCTAssertEqual(saved.esp32Port, newerPort)
+        XCTAssertEqual(store.currentStamp(), bluetoothStamp)
+    }
+
     @MainActor func testHotRefreshAppliesIdleSettingsWithoutWritingBack() throws {
         let root = try root()
         let store = SimulatorInstanceRecordStore(rootURL: root)
@@ -109,7 +160,7 @@ final class SimulatorInstanceSyncTests: XCTestCase {
         defer { endpoint.close() }
         let library = SimulatorInstanceLibrary(store: store, firmwareRoot: root)
         await library.refreshExternalSessions()
-        let item = try XCTUnwrap(library.externalSessions[first.id])
+        guard case .unique(let item)? = library.externalSessions[first.id] else { return XCTFail("应发现唯一 CLI 会话") }
         XCTAssertEqual(item.sessionID, endpoint.sessionID)
         XCTAssertNotEqual(item.sessionID, item.instanceID)
         let context = try XCTUnwrap(library.instances.first)
@@ -148,7 +199,7 @@ final class SimulatorInstanceSyncTests: XCTestCase {
         XCTAssertEqual(library.instances.map(\.id), [other.id])
         XCTAssertFalse(context.runtime.isBorrowedExternalSession)
         let observed = await ExternalSessionScanner(libraryRoot: root).scan(instanceIDs: [first.id])
-        XCTAssertEqual(observed[first.id]?.sessionID, endpoint.sessionID)
+        XCTAssertEqual(observed[first.id], .unique(item))
         XCTAssertEqual(Set(endpoint.commands), ["status"])
     }
 
@@ -214,6 +265,57 @@ final class SimulatorInstanceSyncTests: XCTestCase {
         let publicDirectory = await scanner.scan(instanceIDs: [instance])
         XCTAssertTrue(publicDirectory.isEmpty)
         XCTAssertEqual(Set(endpoint.commands), ["status"])
+    }
+
+    func testScannerDeduplicatesSessionIDsAndRejectsAmbiguousAttachment() async throws {
+        let root = try root(), instance = UUID()
+        let first = try CLITestEndpoint(instanceID: instance, library: root, profile: profile)
+        defer { first.close() }
+        let duplicate = try CLITestEndpoint(instanceID: instance, library: root, profile: profile,
+                                            sessionID: first.sessionID)
+        defer { duplicate.close() }
+        let scanner = ExternalSessionScanner(libraryRoot: root)
+        let initial = await scanner.scan(instanceIDs: [instance])
+        guard case .unique(let candidate)? = initial[instance] else { return XCTFail("相同会话 ID 应去重") }
+        XCTAssertEqual(candidate.sessionID, first.sessionID)
+
+        let second = try CLITestEndpoint(instanceID: instance, library: root, profile: updatedProfile)
+        defer { second.close() }
+        let result = await scanner.scan(instanceIDs: [instance])
+        guard case .ambiguous(let candidates)? = result[instance] else { return XCTFail("应显示多个 CLI 会话") }
+        XCTAssertEqual(candidates.count, 2)
+        XCTAssertEqual(Set(candidates.map(\.sessionID)), [first.sessionID, second.sessionID])
+        do {
+            let attached = try await scanner.connect(at: candidate.directory, expectedSessionID: candidate.sessionID,
+                                                     expectedInstanceID: instance)
+            await attached.connection.close()
+            XCTFail("旧发现结果绕过了附着时的歧义检查")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("多个运行中的 CLI 会话"))
+        }
+    }
+
+    func testScannerRequiresEveryRunningStatusAndDiskBindingField() async throws {
+        let root = try root()
+        let scanner = ExternalSessionScanner(libraryRoot: root)
+        for (statusField, bindingField) in [("hostProcessRunning", nil), ("profileID", nil),
+                                            (nil, "profileID"), (nil, "sessionRoot")] as [(String?, String?)] {
+            let instance = UUID()
+            let endpoint = try CLITestEndpoint(instanceID: instance, library: root, profile: profile,
+                                               omittingStatusField: statusField, omittingBindingField: bindingField)
+            defer { endpoint.close() }
+            let missing = statusField ?? bindingField ?? ""
+            let found = await scanner.scan(instanceIDs: [instance])
+            XCTAssertTrue(found.isEmpty, "扫描接受了缺失的 \(missing)")
+            do {
+                let attached = try await scanner.connect(at: endpoint.directory, expectedSessionID: endpoint.sessionID,
+                                                         expectedInstanceID: instance)
+                await attached.connection.close()
+                XCTFail("附着接受了缺失的 \(missing)")
+            } catch {
+                XCTAssertTrue(error is SimulatorError || error is DecodingError)
+            }
+        }
     }
 
     @MainActor func testExternalOwnerPendingAndFlockBlockDeletionBeforeAnyRecordWrite() async throws {
@@ -315,29 +417,35 @@ final class SimulatorInstanceSyncTests: XCTestCase {
 
 /// A local, same-UID Unix peer using the Runtime's line-delimited status wire format.
 private final class CLITestEndpoint: @unchecked Sendable {
-    let sessionID = UUID()
+    let sessionID: UUID
     let directory: URL
     private let container: URL
     private let lock = NSLock()
     private var received: [String] = []
     private var state = "running"
     private var statusID: UUID?
+    private let omittingStatusField: String?
     private var listener: (any DispatchSourceRead)?
     var commands: [String] { lock.withLock { received } }
 
-    init(instanceID: UUID, library: URL, profile: String) throws {
+    init(instanceID: UUID, library: URL, profile: String, sessionID: UUID = UUID(),
+         omittingStatusField: String? = nil, omittingBindingField: String? = nil) throws {
+        self.sessionID = sessionID
+        self.omittingStatusField = omittingStatusField
         let token = UUID().uuidString.lowercased().prefix(8)
         container = URL(fileURLWithPath: "/private/tmp/atl-" + token, isDirectory: true)
         directory = container.appendingPathComponent("session", isDirectory: true)
         try StandaloneSandboxFiles.createPrivate(container)
         do {
             try StandaloneSandboxFiles.createPrivate(directory)
+            var binding = ["instanceID": instanceID.uuidString.lowercased(), "libraryRoot": library.path,
+                           "sessionRoot": directory.path, "profileID": profile]
+            if let omittingBindingField { binding.removeValue(forKey: omittingBindingField) }
             let descriptor: [String: Any] = [
                 "version": 1, "id": sessionID.uuidString.lowercased(), "directory": directory.path,
                 "socket": "control.sock", "framebuffer": "frame.raw", "width": 466, "height": 466,
                 "capabilities": ["input", "logs", "screenshot"], "profileID": profile,
-                "instanceStorage": ["instanceID": instanceID.uuidString.lowercased(), "libraryRoot": library.path,
-                                    "sessionRoot": directory.path, "profileID": profile]
+                "instanceStorage": binding
             ]
             _ = try StandaloneSandboxFiles.writeExclusive(JSONSerialization.data(withJSONObject: descriptor),
                                                           to: directory.appendingPathComponent("session.json"))
@@ -402,10 +510,12 @@ private final class CLITestEndpoint: @unchecked Sendable {
               let command = payload["command"]?.string else { return }
         let response: SimulatorJSON = lock.withLock {
             received.append(command)
-            return .object(["ok": .bool(true), "result": .object([
+            var status: [String: SimulatorJSON] = [
                 "id": .string((statusID ?? sessionID).uuidString.lowercased()), "state": .string(state),
                 "hostProcessRunning": .bool(state == "running"), "profileID": .string(profile)
-            ])])
+            ]
+            if let omittingStatusField { status.removeValue(forKey: omittingStatusField) }
+            return .object(["ok": .bool(true), "result": .object(status)])
         }
         guard var reply = try? JSONEncoder().encode(response) else { return }
         reply.append(10)

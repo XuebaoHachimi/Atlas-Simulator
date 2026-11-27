@@ -27,8 +27,9 @@ import AppKit
     }
 
     private func saveBluetooth(mode: SimulatorBluetoothMode, port: String) {
+        let baseline = instance.record
         Task {
-            do { try await library.setBluetooth(instance.id, mode: mode, port: port) }
+            do { try await library.setBluetooth(instance.id, mode: mode, port: port, basedOn: baseline) }
             catch { library.errorMessage = error.localizedDescription }
         }
     }

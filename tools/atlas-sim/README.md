@@ -17,6 +17,8 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 | `ATLAS_SIM_RUNTIME` | 当前仓库的 `Sources/AzkiSimulator/Runtime/azki-simulator.py` |
 | `ATLAS_SIM_HOME` | `~/.atlas-sim` |
 
+使用非默认固件库时，同时设置 `ATLAS_SIM_APP_INSTANCES` 才能同步。只设置 `ATLAS_SIM_LIBRARY` 时，实例创建只写 CLI。同步基线、解绑记录和删除记录按 App 实例清单与固件库路径配对保存。
+
 入口优先选择 Engine 的 `python/bin/python3.12`，否则使用 PATH 中的 Python 3.10+。MP4 需要提供 `libx264` 的 `ffmpeg`。崩溃地址符号化可用 `arm-none-eabi-addr2line` 或 `llvm-addr2line`。
 
 ## 会话与数据
@@ -33,13 +35,13 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 
 - `instance list` 合并 CLI 和 App 的记录。 `instance create` 默认同步到 App。 `--no-sync-app` 只写 CLI，之后可用 `instance sync` 显式双向同步。App 原名会保留，CLI 别名使用 ASCII。
 - `instance delete TARGET` 删除闲置实例及其实例数据。 `--keep-app` 只解绑 CLI 别名并保留 App 记录及磁盘数据，后续同步会保留解绑状态。遇到 `instance_busy` 时先在原启动方完成停机结算。
-- 对已存在的实例，`up NAME --profile PROFILE` 覆盖原固件选择。未知别名配合 `--profile` 可启动临时实例。App 实例尚未选择固件时，需要传入 `--profile`；ESP32 实例在 App 内启动。
+- 对已存在的实例，`up NAME --profile PROFILE` 可切换同一硬件型号的固件版本。未知别名配合 `--profile` 可启动临时实例。App 实例尚未选择固件时，需要传入 `--profile`。ESP32 实例在 App 内启动。XRing O62M 会忽略继承的虚拟蓝牙身份，并拒绝显式传入虚拟身份参数。
 - 启动参数按显式 CLI 参数、外部参数设置、App 记录、Runtime 默认值的顺序生效。可用 `--skip-oobe` / `--no-skip-oobe` 及成对的 `--virtual-serial` / `--virtual-address` 覆盖，覆盖值会随本次冷重启继承。
 - `up` 等待 Runtime 控制端点和首个有效帧。 `--gdb-wait` 暂停 CPU，只等控制端点。用 `wait-frame` 验证非黑画面，用业务回执验证设备行为。
 - `down --commit` 等进程组确认回收，检查原事务的 `transactionID` 和 `committed: true`，再归档日志、退出 helper、释放容器。提交和归档意图在发送 `stop` 前落盘。中断后可直接用 `down NAME` 接续，容器释放前会重新验证所有登记的最终归档。
 - Runtime 已写入可核验的回滚回执时，使用 `down NAME --discard` 归档并释放。结果未知时保留会话与事务 ID。没有会话和事务的失败准备记录自动回收。
 - 首次停机时，持久实例执行 `down` 会保留原事务并返回 `stopped_uncommitted`。用 `down --commit` 接续。 `reboot` 提交并冷启动同一实例 UUID。
-- `ps` 同时列出 CLI 会话和当前固件库中已核验的运行中 GUI 会话。可直接用 App 名称或 UUID 执行 `status`、截图、交互、装包及参数命令。 `attach --auto` 登记所有发现的 GUI 会话；`attach TARGET [--alias ALIAS]` 可按名称、UUID 或绝对路径登记。 `detach` 仅移除登记，停机、重启和恢复快照由原启动方操作。
+- `ps` 列出 CLI 会话、当前固件库中已核验的运行中 GUI 会话和显式借用记录。可直接用 App 名称或 UUID 执行 `status`、截图、交互、装包及参数命令。同名会话请使用会话 UUID 选择。 `attach --auto` 登记所有发现的 GUI 会话。 `attach ABSOLUTE_PATH [--alias ALIAS]` 独立核验并借用指定目录，适用于自动发现范围以外的会话。 `detach` 仅移除登记，停机、重启和恢复快照由原启动方操作。
 
 ## 命令速查
 

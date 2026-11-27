@@ -44,6 +44,15 @@ def stamp(info):
             info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def same_directory(first, second):
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
 def _stat(fd, name):
     try:
         return os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -143,8 +152,8 @@ def _validate(records):
                 or not math.isfinite(created)):
             raise _invalid("Invalid Apple reference-date timestamp")
         profile = row.get("selectedProfileID")
-        if profile not in (None, "") and (not isinstance(profile, str) or len(profile) > 128
-                                           or not PROFILE.fullmatch(profile) or ".." in profile):
+        if profile is not None and (not isinstance(profile, str) or len(profile) > 128
+                                    or not PROFILE.fullmatch(profile) or ".." in profile):
             raise _invalid("Invalid selected firmware profile ID")
         if row.get("skipOOBE") is not None and type(row["skipOOBE"]) is not bool:
             raise _invalid("skipOOBE must be boolean")

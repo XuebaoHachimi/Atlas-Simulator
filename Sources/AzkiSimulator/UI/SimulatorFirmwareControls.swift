@@ -7,7 +7,12 @@ import SwiftUI
     let recording: SimulatorRecordingModel
     let instanceName: String?
     var onImportFirmware: (() -> Void)? = nil
-    @State private var pendingProfileID: String?
+    @State private var pendingProfile: PendingProfile?
+
+    private struct PendingProfile {
+        let id: String
+        let original: String?
+    }
 
     private var session: SimulatorSessionModel { runtime.runtimeSession }
 
@@ -38,17 +43,18 @@ import SwiftUI
             if runtime.isBusy { ProgressView("正在检查固件") }
             importDiagnostics
         }
-        .onChange(of: runtime.isServing) { _, serving in if !serving { pendingProfileID = nil } }
-        .onChange(of: runtime.selectedProfileID) { _, _ in pendingProfileID = nil }
-        .onChange(of: runtime.resetEpoch) { _, _ in pendingProfileID = nil }
+        .onChange(of: runtime.isServing) { _, serving in if !serving { pendingProfile = nil } }
+        .onChange(of: runtime.selectedProfileID) { _, _ in pendingProfile = nil }
+        .onChange(of: runtime.resetEpoch) { _, _ in pendingProfile = nil }
     }
 
     private var firmwareSelectionBinding: Binding<String?> {
-        Binding(get: { pendingProfileID ?? runtime.selectedProfileID }, set: { id in
+        Binding(get: { pendingProfile?.id ?? runtime.selectedProfileID }, set: { id in
+            let original = runtime.selectedProfileID
             if runtime.isServing {
-                pendingProfileID = id == runtime.selectedProfileID ? nil : id
+                pendingProfile = id.flatMap { $0 == original ? nil : PendingProfile(id: $0, original: original) }
             } else if let id {
-                Task { await runtime.switchFirmware(to: id) }
+                Task { await runtime.switchFirmware(to: id, replacing: original) }
             } else { runtime.selectedProfileID = nil }
         })
     }
@@ -76,14 +82,14 @@ import SwiftUI
     }
 
     @ViewBuilder private var pendingFirmwareNotice: some View {
-        if let pending = pendingProfileID, runtime.isServing {
+        if let pending = pendingProfile, runtime.isServing {
             HStack(spacing: 8) {
                 Button {
-                    pendingProfileID = nil
+                    pendingProfile = nil
                     Task {
                         await recording.stop()
                         if sharing.isSharing || sharing.sessionURL != nil { _ = await sharing.disable() }
-                        await runtime.switchFirmware(to: pending)
+                        await runtime.switchFirmware(to: pending.id, replacing: pending.original)
                     }
                 } label: {
                     Label("切换并重新开机", systemImage: "arrow.triangle.2.circlepath")
@@ -92,7 +98,7 @@ import SwiftUI
                 .disabled(runtime.isStopping)
                 .accessibilityIdentifier("simulator.switch-firmware")
 
-                Button("取消") { pendingProfileID = nil }
+                Button("取消") { pendingProfile = nil }
                     .buttonStyle(GeminiNeonButtonStyle(tone: .subtle, compact: true))
             }
             Text("将停止设备、保存数据盘，然后用所选固件冷启动。")

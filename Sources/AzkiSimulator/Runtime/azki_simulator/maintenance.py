@@ -15,16 +15,18 @@ import ctypes
 from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import socket
 import stat
+import subprocess
 import sys
 import time
 
-from .minative import _decode, _directory_fd, _path
+from .minative import _decode, _directory_fd, _path, _peer_identity, _read
 
 TMP_ROOT = Path("/private/tmp")
 SESSION_PREFIXES = ("azki-b-", "azki-sim-", "azki-cmd-")
@@ -162,7 +164,9 @@ def _process_started(pid):
     except OSError:
         return ...
     if size == ctypes.sizeof(info):
-        return info.uid, info.start_sec
+        if info.status == 5:  # SZOMB
+            return None
+        return info.uid, info.start_sec + info.start_usec / 1_000_000
     return None if ctypes.get_errno() in (errno.ESRCH, 0) else ...
 
 
@@ -305,6 +309,132 @@ def _instance_dir(library_root, instance_id):
     except (ValueError, TypeError, AttributeError) as error:
         raise MaintenanceError("invalid_instance", "实例 ID 无效，应为小写 UUID") from error
     return identifier, _path(library_root) / "instances" / identifier
+
+
+def _owner_process_live(pid, identity, updated_at):
+    """False for an exited/mismatched process, None for an unavailable probe."""
+    started = _process_started(pid)
+    if started is None:
+        return False
+    if started is not ...:
+        uid, start = started
+        if uid != os.geteuid() or start > updated_at:
+            return False
+        if identity is None:
+            return True  # Legacy Swift v1 App markers have no launch token.
+    try:
+        # Match the CLI's v1 launch-token serialization exactly.
+        observed = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "uid=", "-o", "state=",
+                                   "-o", "lstart=", "-o", "command="], capture_output=True,
+                                  text=True, timeout=2, check=True)
+        uid, state, launch = observed.stdout.strip().split(None, 2)
+        if int(uid) != os.geteuid() or state.startswith("Z"):
+            return False
+        if identity is None:
+            stamp = time.mktime(time.strptime(launch[:24], "%a %b %d %H:%M:%S %Y"))
+            return stamp <= updated_at
+        token = hashlib.sha256(json.dumps({"uid": int(uid), "launch": launch}, sort_keys=True).encode()).hexdigest()
+        return token == identity
+    except (OSError, ValueError, subprocess.SubprocessError):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        # A sandbox or an unavailable process probe is not evidence of exit.
+        return None
+
+
+def _owner_control_live(session):
+    path = session / "control.sock"
+    if len(os.fsencode(path)) > 103:
+        return False
+    with ExitStack() as stack:
+        fd = _directory_fd(session, private=True)
+        stack.callback(os.close, fd)
+        before = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        if (not stat.S_ISSOCK(before.st_mode) or before.st_uid != os.geteuid()
+                or stat.S_IMODE(before.st_mode) != 0o600):
+            return False
+        probe = stack.enter_context(socket.socket(socket.AF_UNIX))
+        probe.settimeout(.25)
+        try:
+            probe.connect(str(path))
+        except (TimeoutError, PermissionError):
+            return True
+        after = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        return _peer_identity(probe)[1] == os.geteuid() and os.path.samestat(before, after)
+
+
+def instance_owner_active(instance, *, session_only=None, preparing_session=None, allow_parent_reservation=False):
+    """Check the v1 marker while holding storage/.lock for recovery writes."""
+    from .instance_storage import _uuid
+    try:
+        owner = _decode(_read(instance / ".owner.json", 8192, private=True))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    try:
+        if (type(owner["version"]) is not int or owner["version"] != 1 or owner["owner"] not in ("app", "cli")
+                or owner["instanceID"] != instance.name or owner["library"] != str(instance.parent.parent)):
+            raise ValueError("Owner is bound to a different instance")
+        session = owner.get("session")
+        if session is not None:
+            if not isinstance(session, str) or "\0" in session or str(_path(session)) != session:
+                raise ValueError("Invalid owner session path")
+            session = Path(session)
+        elif owner["owner"] == "cli":
+            raise ValueError("Missing CLI session")
+        if owner.get("sessionID") is not None:
+            _uuid(owner["sessionID"])
+        processes = []
+        for role in ("owner", "helper"):
+            pid, token = owner.get(role + "PID"), owner.get(role + "Identity")
+            if pid is None and token is None:
+                continue
+            if (type(pid) is not int or not 2 <= pid <= 2**31 - 1
+                    or (token is not None and (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token)))):
+                raise ValueError("Invalid owner process identity")
+            processes.append((pid, token))
+        updated = owner.get("updatedAt")
+        if updated is not None and (type(updated) not in (int, float) or not 0 < updated < float("inf")):
+            raise ValueError("Invalid owner timestamp")
+        if session_only is not None and session != session_only:
+            return False
+        stamp = updated if updated is not None else float("inf")
+        parent = owner["owner"] == "app" and bool(processes) and all(
+            pid == os.getppid() and _owner_process_live(pid, token, stamp) is True
+            for pid, token in processes)
+        if allow_parent_reservation and session is None and parent:
+            return False  # Swift delegates explicit recovery under its own session-less claim.
+        if (preparing_session is not None and session == preparing_session
+                and (parent or (owner["owner"] == "cli" and not processes))):
+            # The preparing owner may recover a previous run, but no retry
+            # may roll back its own already-prepared transaction.
+            pending_path = instance / "storage/pending.json"
+            pending = _read_json(pending_path)
+            if not os.path.lexists(pending_path) or (pending and pending.get("sessionRoot") != str(session)):
+                return False
+        for pid, token in processes:
+            if _owner_process_live(pid, token, stamp) is not False:
+                return True
+        if owner["owner"] == "cli":
+            # CLI reserves via a directory flock while it has no helper PID.
+            with ExitStack() as stack:
+                fd = _directory_fd(instance, private=True)
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if session is not None:
+            try:
+                return _owner_control_live(session)
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+        return False
+    except (OSError, TypeError, ValueError, KeyError):
+        # Unreadable or malformed ownership never authorizes destructive recovery.
+        return True
 
 
 def _owned_dir(path):
@@ -463,62 +593,67 @@ def _repair_head(store, storage):
     return best[1]
 
 
-def reset_instance(library_root, instance_id, *, finish_sessions=True, locked_session=None):
+def reset_instance(library_root, instance_id, *, finish_sessions=True, locked_session=None,
+                   preparing_session=None, allow_parent_reservation=False):
     """Settle one instance so it can start; never touches committed data."""
+    from .instance_storage import _acquire_storage_lock, finish_session_storage
     identifier, instance = _instance_dir(library_root, instance_id)
     result = {"ok": True, "version": 1, "instanceID": identifier, "recovered": False, "removed": []}
     removed = result["removed"]
     if _owned_dir(instance) is None:
         return result
     storage = instance / "storage"
-    if _owned_dir(storage) is None:
-        _sweep(instance, storage, removed)
-        return result
-    pending = _read_json(storage / "pending.json")
-    if (storage / "pending.json").exists() or os.path.islink(storage / "pending.json"):
-        session = pending.get("sessionRoot") if pending else None
-        if isinstance(session, str) and session.startswith("/") and finish_sessions:
-            container = Path(session).parent
-            state, newest = session_state(container)
-            if state in ("running", "unconfirmed") or (state == "unknown" and container != locked_session
-                    and time.time() - newest < GRACE_SECONDS):
+    with ExitStack() as stack:
+        lock = None
+        if _owned_dir(storage) is not None:
+            try:
+                lock = _acquire_storage_lock(storage)
+            except BlockingIOError:
                 result.update(active=True, message="此实例仍在运行，未改动它的数据")
                 return result
-            try:
-                from .instance_storage import finish_session_storage
-                receipt = finish_session_storage(library_root, Path(session), identifier)
-                result.update(recovered=True, committed=bool(receipt.get("committed")))
-            except Exception:
-                pass  # Fall back to rolling back below.
-        if (storage / "pending.json").exists() or os.path.islink(storage / "pending.json"):
-            store = _open_store(storage)
-            try:
-                if _read_json(storage / "pending.json") != pending:
-                    result.update(active=True)
+            stack.callback(os.close, lock)
+        if instance_owner_active(instance, preparing_session=preparing_session,
+                                 allow_parent_reservation=allow_parent_reservation):
+            result.update(active=True, message="此实例仍在运行，未改动它的数据")
+            return result
+        if lock is None:
+            _sweep(instance, storage, removed)
+            return result
+        pending_path = storage / "pending.json"
+        if os.path.lexists(pending_path):
+            pending = _read_json(pending_path)
+            session = pending.get("sessionRoot") if pending else None
+            if isinstance(session, str) and session.startswith("/") and finish_sessions:
+                container = Path(session).parent
+                state, newest = session_state(container)
+                if state in ("running", "unconfirmed") or (state == "unknown" and container != locked_session
+                        and time.time() - newest < GRACE_SECONDS):
+                    result.update(active=True, message="此实例仍在运行，未改动它的数据")
                     return result
+                try:
+                    receipt = finish_session_storage(library_root, Path(session), identifier, held_lock=lock)
+                    result.update(recovered=True, committed=bool(receipt.get("committed")))
+                except Exception:
+                    pass  # Fall back to rolling back below.
+            if os.path.lexists(pending_path):
                 _settle_pending(storage, removed)
                 result.update(recovered=True, committed=False)
-            finally:
-                if store is not None:
-                    store.close()
-            if isinstance(session, str) and session.startswith("/"):
-                _leave_receipt(Path(session), identifier, pending)
-    store = _open_store(storage)
-    try:
+                if isinstance(session, str) and session.startswith("/"):
+                    _leave_receipt(Path(session), identifier, pending)
+        store = _open_store(storage, lock)
+        if store is not None:
+            stack.callback(store.close)
         _sweep(instance, storage, removed)
         if store is not None:
             removed.extend(store.reap_snapshot_staging())
             repaired = _repair_head(store, storage)
             if repaired:
                 result.update(recovered=True, headRepaired=repaired)
-            if not os.path.lexists(storage / "pending.json"):
+            if not os.path.lexists(pending_path):
                 try:
                     store.retire_previous(store.head())
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-    finally:
-        if store is not None:
-            store.close()
     return result
 
 
@@ -538,15 +673,13 @@ def _leave_receipt(session, instance_id, pending):
         pass
 
 
-def _open_store(storage):
-    """Hold the instance lock; None when the store has no metadata yet."""
+def _open_store(storage, held_lock):
+    """Open metadata under the recovery lock, when present."""
     from .instance_storage import InstanceStorage
     if not (storage / "instance.json").exists():
         return None
     try:
-        return InstanceStorage(storage)
-    except BlockingIOError as error:
-        raise MaintenanceError("instance_busy", "此实例正被另一个操作使用，请稍后重试") from error
+        return InstanceStorage(storage, held_lock=held_lock)
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -561,7 +694,7 @@ def _protected_paths():
     return protected
 
 
-def _settle_session(root, library_root):
+def _settle_session(root, library_root, *, check_owner=True):
     """None when the session may go; otherwise why it must stay for now.
 
     A stopped run whose instance transaction is still open keeps its working
@@ -571,6 +704,16 @@ def _settle_session(root, library_root):
     session = Path(root) / "session"
     binding_path = session / "instance-storage.json"
     binding = _read_json(binding_path)
+    if check_owner and library_root is not None:
+        claim = binding or atlas_owner(root)
+        if claim and claim.get("libraryRoot", str(library_root)) == str(library_root):
+            try:
+                _, instance = _instance_dir(library_root, claim.get("instanceID"))
+            except MaintenanceError:
+                pass
+            else:
+                if instance_owner_active(instance, session_only=session):
+                    return "instance-owned"
     if binding is None:
         return "unreadable-storage-binding" if os.path.lexists(binding_path) else None
     receipt = _read_json(session / "instance-storage-result.json")
@@ -595,8 +738,10 @@ def _settle_session(root, library_root):
     if pending.get("sessionRoot") != str(session):
         return None
     try:
-        reset_instance(library_root, instance_id, locked_session=Path(root))
+        result = reset_instance(library_root, instance_id, locked_session=Path(root))
     except Exception:
+        return "awaiting-instance-reset"
+    if result.get("active"):
         return "awaiting-instance-reset"
     return None if (session / "instance-storage-result.json").exists() or not os.path.lexists(pending_path) \
         else "awaiting-instance-reset"
@@ -702,7 +847,7 @@ def _release_if_idle(path, library_root, *, now, discard_unstarted=False, instan
                     return "recent"
             if path.name.startswith("azki-cmd-") and not _cmd_leftovers_only(path):
                 return "unknown-helper-files"
-            waiting = _settle_session(path, library_root)
+            waiting = _settle_session(path, library_root, check_owner=not discard_unstarted)
             if waiting:
                 return waiting
             remove_tree(path.parent, path.name)

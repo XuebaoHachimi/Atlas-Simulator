@@ -1,9 +1,12 @@
 """Reconcile App UUIDs and CLI aliases under App-store then registry locks."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
 import time
 import uuid
 
 from . import AtlasError, write_json
-from .app_store import APPLE_EPOCH, MODEL, PROFILE, uuid_key
+from .app_store import APPLE_EPOCH, FILENAME, MODEL, PROFILE, same_directory, uuid_key
 from .registry import Registry, alias
 
 
@@ -51,45 +54,87 @@ def _metadata(row, record=None):
             **({"model": record["model"], "app_record": record} if record else {})}
 
 
-def visible_instances(data, records, *, include_missing=False):
-    mapped = {}
-    for row in data["instances"].values():
-        key = row["uuid"]
-        if key in data["deleted_app_ids"]:
-            continue
-        record = records.get(key)
-        if record is None and key in data["synced_app_ids"] and not include_missing:
-            continue
-        mapped[key] = {**_metadata(row, record), "source": "synced" if record else "cli"}
-    occupied = {**data, "instances": dict(data["instances"])}
-    for key, record in records.items():
-        if key in mapped or key in data["deleted_app_ids"]:
-            continue
-        name = app_alias(occupied, key, record["name"])
-        row = {"alias": name, "uuid": key}
-        occupied["instances"][name] = row
-        mapped[key] = {**_metadata(row, record), "source": "app"}
-    return list(mapped.values())
-
-
 def matches_target(target, *values):
     return target is not None and (target in values or uuid_key(target) in values)
 
 
 class Instances:
-    def __init__(self, store, registry):
+    def __init__(self, store, registry, library, *, guard_removals):
         self.store, self.registry = store, registry
+        self.guard_removals = guard_removals
+        self.library = str(library.resolve())
+        self.app_file = str(store.root.resolve() / FILENAME) if store else None
+        self.scope = json.dumps([self.app_file, self.library], ensure_ascii=False, separators=(",", ":"))
+
+    @contextmanager
+    def locked(self, *, create=False):
+        if self.store is None:
+            if create:
+                raise AtlasError("app_store_disabled",
+                                 "Pair this firmware library with ATLAS_SIM_APP_INSTANCES before syncing")
+            yield None
+        else:
+            with self.store.locked(create=create) as app:
+                yield app
+
+    def require_library(self, library):
+        if not same_directory(library, Path(self.library)):
+            raise AtlasError("app_scope_mismatch", "Use the firmware library paired with this App instance store")
+
+    def state(self, data, *, write=False):
+        scopes = data["app_scopes"]
+        if self.app_file is not None:
+            for entry in scopes.values():
+                filename = entry["app_instances_path"]
+                if (filename and not same_directory(Path(entry["library_root"]), Path(self.library))
+                        and same_directory(Path(filename).parent, Path(self.app_file).parent)):
+                    raise AtlasError("app_scope_mismatch", "This App instance store is paired with a different firmware library",
+                                     library_root=entry["library_root"])
+        empty = {"app_instances_path": self.app_file, "library_root": self.library,
+                 "synced_app_ids": [], "detached_app_ids": [], "deleted_app_ids": {}}
+        return scopes.setdefault(self.scope, empty) if write else scopes.get(self.scope, empty)
+
+    def in_scope(self, row, records):
+        if "app_scope" in row:
+            return row["app_scope"] == self.scope
+        if row.get("library_root", self.library) != self.library:
+            return False
+        # Legacy synchronized rows have no recorded origin. Rebind them only
+        # when the chosen App table actually contains that UUID.
+        return row.get("app_sync") not in ("synced", "pending") or row["uuid"] in records
+
+    def view(self, data, records, *, include_missing=False):
+        scope = self.state(data)
+        deleted = scope["deleted_app_ids"].keys() | data["deleted_app_ids"].keys()
+        mapped = {}
+        for row in data["instances"].values():
+            key = row["uuid"]
+            if key in deleted or not self.in_scope(row, records):
+                continue
+            record = records.get(key)
+            if record is None and key in scope["synced_app_ids"] and not include_missing:
+                continue
+            mapped[key] = {**_metadata(row, record), "source": "synced" if record else "cli"}
+        occupied = {**data, "instances": dict(data["instances"])}
+        for key, record in records.items():
+            if key in mapped or key in deleted:
+                continue
+            name = app_alias(occupied, key, record["name"])
+            row = {"alias": name, "uuid": key}
+            occupied["instances"][name] = row
+            mapped[key] = {**_metadata(row, record), "source": "app"}
+        return list(mapped.values())
 
     def list(self):
-        with self.store.locked() as app:
-            return visible_instances(self.registry.read(), app.records if app else {})
+        with self.locked() as app:
+            return self.view(self.registry.read(), app.records if app else {})
 
     def resolve(self, target):
-        with self.store.locked() as app:
+        with self.locked() as app:
             return self.resolve_locked(self.registry.read(), app.records if app else {}, target)
 
     def resolve_locked(self, data, records, target, *, include_missing=False):
-        rows = [item for item in visible_instances(data, records, include_missing=include_missing)
+        rows = [item for item in self.view(data, records, include_missing=include_missing)
                 if matches_target(target, item["alias"], item["uuid"], item["display_name"])]
         if len(rows) > 1:
             raise AtlasError("ambiguous_identity", f"Select an instance by UUID; multiple instances match {target!r}",
@@ -103,63 +148,75 @@ class Instances:
 
     def create(self, name, profile, *, sync=True):
         name = alias(name)
-        if not sync:
+        if not sync or self.store is None:
             with self.registry.edit() as data:
                 row = _new(name, profile, sync=False)
+                row["library_root"] = self.library
                 self.registry._check(self.registry._matches(data, self.registry._tokens(name, row)))
                 data["instances"][name] = row
             return {**_metadata(row), "source": "cli"}
-        with self.store.locked(create=True) as app, self.registry.lock():
+        with self.locked(create=True) as app, self.registry.lock():
             data = self.registry._read()
+            scope = self.state(data, write=True)
             row = data["instances"].get(name)
-            if not row or row.get("app_sync") != "pending" or row["profile"] != profile:
+            if (not row or not self.in_scope(row, app.records)
+                    or row.get("app_sync") != "pending" or row["profile"] != profile):
                 row = _new(name, profile, sync=True)
                 self.registry._check(self.registry._matches(data, self.registry._tokens(name, row)))
                 if any(record["name"] == name for record in app.records.values()):
                     raise AtlasError("alias_exists", f"App instance already uses the name {name}")
+                row.update(app_scope=self.scope, library_root=self.library)
                 data["instances"][name] = row
                 # Persist the UUID before publishing it to the other store.
                 write_json(self.registry.file, data)
             key = row["uuid"]
             if key not in app.records:
                 app.apply({key: _fields(row)})
-            self._remember(data, row, app.records[key])
+            self._remember(scope, row, app.records[key])
             write_json(self.registry.file, data)
             return {**_metadata(row, app.records[key]), "source": "synced"}
 
-    @staticmethod
-    def _remember(data, row, record):
+    def _remember(self, scope, row, record):
         row.update(display_name=record["name"], profile=record.get("selectedProfileID") or None,
-                   model=record["model"], created_at=record["createdAt"], app_sync="synced")
-        if row["uuid"] not in data["synced_app_ids"]:
-            data["synced_app_ids"].append(row["uuid"])
+                   model=record["model"], created_at=record["createdAt"], app_sync="synced",
+                   app_scope=self.scope, library_root=self.library)
+        if row["uuid"] not in scope["synced_app_ids"]:
+            scope["synced_app_ids"].append(row["uuid"])
 
     def sync(self):
-        with self.store.locked(create=True) as app, self.registry.lock():
+        with self.locked(create=True) as app, self.registry.lock():
             data = self.registry._read()
-            synced = set(data["synced_app_ids"])
-            detached = set(data["detached_app_ids"])
-            deleted = set(data["deleted_app_ids"])
-            changes = {key: None for key in app.records if key in deleted}
+            scope = self.state(data, write=True)
+            synced = set(scope["synced_app_ids"])
+            detached = set(scope["detached_app_ids"])
+            deleted = set(scope["deleted_app_ids"])
+            removals = sorted(deleted & app.records.keys())
+            changes = dict.fromkeys(removals)
             for name, row in list(data["instances"].items()):
                 key = row["uuid"]
+                if not self.in_scope(row, app.records):
+                    continue
                 if key in detached | deleted or (key in synced and key not in app.records):
                     del data["instances"][name]
-                elif key not in app.records:
+                elif key not in app.records and key not in data["synced_app_ids"]:
                     # Preserve the creation timestamp even when upgrading a legacy registry.
                     row.setdefault("created_at", time.time() - APPLE_EPOCH)
                     changes[key] = _fields(row)
-            if changes:
+            if removals:
+                with self.guard_removals(removals, data, app.records):
+                    app.apply(changes)
+            elif changes:
                 app.apply(changes)
-            mapped = {row["uuid"]: row for row in data["instances"].values()}
-            data["synced_app_ids"] = []
+            mapped = {row["uuid"]: row for row in data["instances"].values() if self.in_scope(row, app.records)}
+            foreign = {row["uuid"] for row in data["instances"].values()} - mapped.keys()
+            scope["synced_app_ids"] = []
             for key, record in app.records.items():
-                if key in detached:
+                if key in detached or key in foreign or key in data["detached_app_ids"] or key in data["deleted_app_ids"]:
                     continue
                 if key not in mapped:
                     name = app_alias(data, key, record["name"])
                     row = {"alias": name, "uuid": key}
                     data["instances"][name] = mapped[key] = row
-                self._remember(data, mapped[key], record)
+                self._remember(scope, mapped[key], record)
             write_json(self.registry.file, data)
-            return {"instances": visible_instances(data, app.records)}
+            return {"instances": self.view(data, app.records)}

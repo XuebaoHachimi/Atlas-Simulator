@@ -29,18 +29,27 @@ import UniformTypeIdentifiers
                 Button("断开视图") { SimulatorInstanceActions.detach(instance) }
                     .accessibilityIdentifier("simulator.detach-cli")
             }
-        } else if let external = library.externalSessions[instance.id], instance.allowsOwnershipActions,
+        } else if let match = library.externalSessions[instance.id], instance.allowsOwnershipActions,
                   !runtime.isServing, runtime.runtimeSession.manifest == nil, !instance.sharing.isSharing {
-            banner("检测到运行中的 CLI 会话") {
-                Button("连接 CLI 画面") {
-                    Task {
-                        await runtime.attachBorrowedExternalSession(at: external.directory,
-                            expectedSessionID: external.sessionID, expectedInstanceID: external.instanceID)
+            switch match {
+            case .unique(let external):
+                banner("检测到运行中的 CLI 会话") {
+                    Button("连接 CLI 画面") {
+                        Task {
+                            await runtime.attachBorrowedExternalSession(at: external.directory,
+                                expectedSessionID: external.sessionID, expectedInstanceID: external.instanceID)
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!runtime.canBorrowExternalSession || instance.sharing.isBusy || instance.sharing.sessionURL != nil)
+                    .accessibilityIdentifier("simulator.attach-cli")
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!runtime.canBorrowExternalSession || instance.sharing.isBusy || instance.sharing.sessionURL != nil)
-                .accessibilityIdentifier("simulator.attach-cli")
+            case .ambiguous(let candidates):
+                banner("匹配到 \(candidates.count) 个运行中的 CLI 会话") {
+                    Text("请在 CLI 中仅保留一个会话")
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityIdentifier("simulator.ambiguous-cli")
             }
         }
     }

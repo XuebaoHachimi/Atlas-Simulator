@@ -900,6 +900,7 @@ private struct SimulatorInspectorAttachment: ViewModifier {
     @State private var serial = ""
     @State private var address = ""
     @State private var loading = true
+    @State private var baseline: SimulatorInstanceRecord?
     @State private var failureMessage: String?
 
     var body: some View {
@@ -940,8 +941,9 @@ private struct SimulatorInspectorAttachment: ViewModifier {
                 }
                 ToolbarItem(placement: .destructiveAction) {
                     Button("应用新身份并重建数据", role: .destructive) {
+                        guard let baseline else { return }
                         do {
-                            try library.setVirtualIdentity(instance.id, identity: .init(serial: serial, address: address))
+                            try library.setVirtualIdentity(instance.id, identity: .init(serial: serial, address: address), basedOn: baseline)
                             dismiss()
                         } catch { failureMessage = error.localizedDescription }
                     }
@@ -954,9 +956,11 @@ private struct SimulatorInspectorAttachment: ViewModifier {
         .frame(minWidth: 480, minHeight: 380)
         .task {
             defer { loading = false }
+            let original = instance.record
+            baseline = original
             do {
                 let identity: SimulatorVirtualIdentity
-                if let requested = instance.record.virtualIdentity { identity = requested }
+                if let requested = original.virtualIdentity { identity = requested }
                 else { identity = try await instance.runtime.savedVirtualIdentity() ?? .generated(for: instance.id) }
                 serial = identity.serial; address = identity.address
             } catch { failureMessage = error.localizedDescription }
@@ -1061,12 +1065,15 @@ private struct SimulatorInspectorAttachment: ViewModifier {
     let instance: SimulatorInstanceContext
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
+    @State private var baseline: SimulatorInstanceRecord
     @State private var failureMessage: String?
 
     init(library: SimulatorInstanceLibrary, instance: SimulatorInstanceContext) {
         self.library = library
         self.instance = instance
-        _name = State(initialValue: instance.record.name)
+        let original = instance.record
+        _name = State(initialValue: original.name)
+        _baseline = State(initialValue: original)
     }
 
     var body: some View {
@@ -1087,7 +1094,7 @@ private struct SimulatorInspectorAttachment: ViewModifier {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        do { try library.rename(instance.id, name: name); dismiss() }
+                        do { try library.rename(instance.id, name: name, basedOn: baseline); dismiss() }
                         catch { failureMessage = error.localizedDescription }
                     }
                     .buttonStyle(GeminiNeonButtonStyle(tone: .primary, compact: true))

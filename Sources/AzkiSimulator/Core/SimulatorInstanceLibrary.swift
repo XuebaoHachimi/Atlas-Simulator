@@ -92,7 +92,7 @@ final class SimulatorInstanceLibrary {
     @ObservationIgnored private let externalScanner: ExternalSessionScanner
     @ObservationIgnored private var processedStamp: SimulatorInstanceRecordStore.DocumentStamp?
     @ObservationIgnored private var scanningSessions = false
-    private(set) var externalSessions: [UUID: ExternalSimulatorSession] = [:]
+    private(set) var externalSessions: [UUID: ExternalSessionMatch] = [:]
     @ObservationIgnored private let maximumRuntimeSeconds: Int
     @ObservationIgnored private var launchMaintenance: Task<Void, Never>?
     private static let selectionKey = "AzkiSimulator.selectedInstanceID"
@@ -179,8 +179,9 @@ final class SimulatorInstanceLibrary {
             }
             let context = SimulatorInstanceContext(record: record, maximumRuntimeSeconds: maximumRuntimeSeconds,
                                                    firmwareRoot: externalScanner.libraryRoot)
-            context.runtime.onUserProfileSelection = { [weak self, weak context] in
-                if let context { self?.persistSelection(context) }
+            context.runtime.onUserProfileSelection = { [weak self, weak context] original, selected in
+                guard let self, let context else { return }
+                try self.persistSelection(context, replacing: original, with: selected)
             }
             context.runtime.onIdle = { [weak self] in self?.runtimeStateChanged() }
             return context
@@ -206,16 +207,40 @@ final class SimulatorInstanceLibrary {
         reconcile(records)
     }
 
-    private func updateRecord(_ id: UUID, _ transform: (inout SimulatorInstanceRecord) throws -> Void) throws {
+    private func updateRecord(_ id: UUID, basedOn baseline: SimulatorInstanceRecord? = nil,
+                              _ transform: (inout SimulatorInstanceRecord) throws -> Void) throws {
         guard storageAvailable else { throw SimulatorInstanceStoreError.unsafe("实例存储不可用") }
-        guard instances.first(where: { $0.id == id })?.allowsOwnershipActions == true else {
+        guard let instance = instances.first(where: { $0.id == id }), instance.allowsOwnershipActions else {
             throw SimulatorInstanceStoreError.invalid("当前实例无法修改")
         }
-        try applyMutation { records in
-            guard let index = records.firstIndex(where: { $0.id == id }) else {
-                throw SimulatorInstanceStoreError.invalid("实例已从磁盘移除")
+        let original = baseline ?? instance.record
+        guard original.id == id else { throw SimulatorInstanceStoreError.invalid("编辑副本的实例标识不匹配") }
+        var edited = original
+        try transform(&edited)
+        do {
+            try applyMutation { records in
+                guard let index = records.firstIndex(where: { $0.id == id }) else {
+                    throw SimulatorInstanceStoreError.invalid("实例已从磁盘移除")
+                }
+                var current = records[index]
+                func merge<Value: Equatable>(_ field: WritableKeyPath<SimulatorInstanceRecord, Value>, _ name: String) throws {
+                    let previous = original[keyPath: field]
+                    let next = edited[keyPath: field]
+                    guard next != previous else { return }
+                    guard current[keyPath: field] == previous else { throw SimulatorInstanceStoreError.conflict(name) }
+                    current[keyPath: field] = next
+                }
+                try merge(\.name, "实例名称")
+                try merge(\.selectedProfileID, "固件选择")
+                try merge(\.virtualIdentity, "虚拟设备身份")
+                try merge(\.skipOOBE, "跳过首次设置")
+                try merge(\.bluetoothMode, "蓝牙连接方式")
+                try merge(\.esp32Port, "ESP32 串口")
+                records[index] = current
             }
-            try transform(&records[index])
+        } catch SimulatorInstanceStoreError.conflict(let field) {
+            refreshInstances()
+            throw SimulatorInstanceStoreError.conflict(field)
         }
     }
 
@@ -287,8 +312,8 @@ final class SimulatorInstanceLibrary {
         return instances.first { $0.id == id }!
     }
 
-    func rename(_ id: UUID, name: String) throws {
-        try updateRecord(id) { $0.name = name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    func rename(_ id: UUID, name: String, basedOn baseline: SimulatorInstanceRecord? = nil) throws {
+        try updateRecord(id, basedOn: baseline) { $0.name = name.trimmingCharacters(in: .whitespacesAndNewlines) }
     }
 
     /// Delete one instance: stop it, drop its record, then remove its own data.
@@ -403,26 +428,25 @@ final class SimulatorInstanceLibrary {
         }
     }
 
-    func setVirtualIdentity(_ id: UUID, identity: SimulatorVirtualIdentity) throws {
-        try updateRecord(id) { $0.virtualIdentity = try identity.validated(model: $0.model) }
+    func setVirtualIdentity(_ id: UUID, identity: SimulatorVirtualIdentity, basedOn baseline: SimulatorInstanceRecord? = nil) throws {
+        try updateRecord(id, basedOn: baseline) { $0.virtualIdentity = try identity.validated(model: $0.model) }
     }
 
-    func persistSelection(_ instance: SimulatorInstanceContext) {
-        guard storageAvailable, !instance.isRemovedFromDisk, !instance.isDeleting,
-              !instance.runtime.isBorrowedExternalSession,
-              instance.record.selectedProfileID != instance.runtime.selectedProfileID else { return }
-        do { try updateRecord(instance.id) { $0.selectedProfileID = instance.runtime.selectedProfileID } }
-        catch { errorMessage = "未能保存固件选择：\(error.localizedDescription)" }
+    private func persistSelection(_ instance: SimulatorInstanceContext, replacing original: String?, with selected: String?) throws {
+        var baseline = instance.record
+        baseline.selectedProfileID = original
+        try updateRecord(instance.id, basedOn: baseline) { $0.selectedProfileID = selected }
     }
 
     func setSkipOOBE(_ id: UUID, enabled: Bool) throws {
         try updateRecord(id) { $0.skipOOBE = enabled }
     }
 
-    func setBluetooth(_ id: UUID, mode: SimulatorBluetoothMode, port: String) async throws {
+    func setBluetooth(_ id: UUID, mode: SimulatorBluetoothMode, port: String, basedOn baseline: SimulatorInstanceRecord? = nil) async throws {
         guard storageAvailable, let instance = instances.first(where: { $0.id == id }) else {
             throw SimulatorInstanceStoreError.invalid("实例存储不可用")
         }
+        let baseline = baseline ?? instance.record
         if !port.isEmpty { try SimulatorSerialDevice.validatePath(port) }
         // Only release idle bridge handles immediately; when the device is
         // running, persist the new preference so it takes effect on next boot.
@@ -430,8 +454,8 @@ final class SimulatorInstanceLibrary {
             _ = await instance.runtime.stop()
             instance.bluetooth.stop()
         }
-        try updateRecord(id) {
-            $0.bluetoothMode = mode
+        try updateRecord(id, basedOn: baseline) {
+            if mode != ($0.bluetoothMode ?? .virtual) { $0.bluetoothMode = mode }
             $0.esp32Port = port.isEmpty ? nil : port
         }
     }

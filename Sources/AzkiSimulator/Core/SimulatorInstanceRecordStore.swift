@@ -24,11 +24,13 @@ nonisolated struct SimulatorInstanceRecord: Codable, Equatable, Identifiable, Se
 
 nonisolated enum SimulatorInstanceStoreError: LocalizedError, Equatable, Sendable {
     case invalid(String)
+    case conflict(String)
     case unsafe(String)
     case io(String, Int32)
     var errorDescription: String? {
         switch self {
         case .invalid(let detail): "实例记录无效：\(detail)"
+        case .conflict(let field): "实例编辑冲突：「\(field)」已被其他操作修改，已保留磁盘最新值。请依据最新值重新编辑。"
         case .unsafe(let detail): "实例记录存储已阻止不安全操作：\(detail)"
         case .io(let operation, let code): "实例记录\(operation)失败（errno \(code)）"
         }

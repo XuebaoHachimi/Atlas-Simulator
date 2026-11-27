@@ -14,7 +14,7 @@ from . import AtlasError, path
 _TOOL = Path(__file__).resolve().parents[1]
 _ATLAS_ENGINE = Path("/Applications/Atlas Simulator.app/Contents/Resources/Engine")
 _LEGACY_ENGINE = Path("/Applications/Azki Simulator.app/Contents/Resources/Engine")
-_LIBRARY = Path.home() / "Library/Application Support/com.hachimi.atlas.simulator/FirmwareLibrary"
+DEFAULT_LIBRARY = Path.home() / "Library/Application Support/com.hachimi.atlas.simulator/FirmwareLibrary"
 _IMPORT_LOCK = Lock()
 
 
@@ -39,7 +39,7 @@ class Environment:
         if runtime.is_dir():
             runtime /= "azki-simulator.py"
         python = engine / "python/bin/python3.12"
-        return cls(engine, setting("LIBRARY", _LIBRARY), runtime,
+        return cls(engine, setting("LIBRARY", DEFAULT_LIBRARY), runtime,
                    setting("HOME", Path.home() / ".atlas-sim"),
                    python if os.access(python, os.X_OK) else Path(sys.executable))
 

@@ -8,6 +8,11 @@ nonisolated struct ExternalSimulatorSession: Equatable, Sendable {
     let profileID: String
 }
 
+nonisolated enum ExternalSessionMatch: Equatable, Sendable {
+    case unique(ExternalSimulatorSession)
+    case ambiguous([ExternalSimulatorSession])
+}
+
 /// Discover only persistent CLI sessions, using the same authenticated control
 /// channel as the display. This scanner never writes to the session.
 nonisolated struct ExternalSessionScanner: Sendable {
@@ -20,20 +25,24 @@ nonisolated struct ExternalSessionScanner: Sendable {
         self.temporaryRoot = temporaryRoot
     }
 
-    func scan(instanceIDs: Set<UUID>) async -> [UUID: ExternalSimulatorSession] {
+    func scan(instanceIDs: Set<UUID>) async -> [UUID: ExternalSessionMatch] {
         guard !instanceIDs.isEmpty,
               let names = try? FileManager.default.contentsOfDirectory(atPath: temporaryRoot.path) else { return [:] }
-        var found: [UUID: ExternalSimulatorSession] = [:]
+        var found: [UUID: [ExternalSimulatorSession]] = [:]
         for name in names.sorted() where Self.isCLIContainer(name) {
-            if Task.isCancelled { break }
+            if Task.isCancelled { return [:] }
             let directory = temporaryRoot.appendingPathComponent(name).appendingPathComponent("session", isDirectory: true)
             guard let item = try? descriptor(at: directory), instanceIDs.contains(item.instanceID),
-                  found[item.instanceID] == nil,
+                  found[item.instanceID]?.contains(where: { $0.sessionID == item.sessionID }) != true,
                   let verified = try? await connect(item) else { continue }
-            found[item.instanceID] = item
+            found[item.instanceID, default: []].append(item)
             await verified.connection.close()
         }
-        return found
+        guard !Task.isCancelled else { return [:] }
+        return found.compactMapValues { candidates in
+            guard let first = candidates.first else { return nil }
+            return candidates.count == 1 ? .unique(first) : .ambiguous(candidates)
+        }
     }
 
     func connect(at directory: URL, expectedSessionID: UUID, expectedInstanceID: UUID) async throws
@@ -42,7 +51,15 @@ nonisolated struct ExternalSessionScanner: Sendable {
         guard expected.sessionID == expectedSessionID, expected.instanceID == expectedInstanceID else {
             throw SimulatorError.invalidSession("CLI 会话或实例标识已变化")
         }
-        return try await connect(expected)
+        // Recheck at click time because the last sidebar scan may be out of date.
+        switch await scan(instanceIDs: [expectedInstanceID])[expectedInstanceID] {
+        case .unique(let item) where item == expected:
+            return try await connect(item)
+        case .ambiguous:
+            throw SimulatorError.remote("同一实例匹配多个运行中的 CLI 会话，请在 CLI 中仅保留一个会话后再连接。")
+        default:
+            throw SimulatorError.disconnected
+        }
     }
 
     private func connect(_ expected: ExternalSimulatorSession) async throws
@@ -53,8 +70,8 @@ nonisolated struct ExternalSessionScanner: Sendable {
             guard connection.manifest.id == expected.sessionID else { throw SimulatorError.disconnected }
             let status = try await connection.command("status", timeoutSeconds: 0.5)
             guard status["id"]?.string.flatMap(UUID.init(uuidString:)) == expected.sessionID,
-                  status["state"]?.string == "running", status["hostProcessRunning"]?.bool != false,
-                  status["profileID"]?.string.map({ $0 == expected.profileID }) ?? true,
+                  status["state"]?.string == "running", status["hostProcessRunning"]?.bool == true,
+                  status["profileID"]?.string == expected.profileID,
                   status["sessionRoot"]?.string.map({ $0 == directory.path }) ?? true,
                   status["libraryRoot"]?.string.map({ $0 == libraryRoot.path }) ?? true,
                   try descriptor(at: directory) == expected else {
@@ -90,8 +107,8 @@ nonisolated struct ExternalSessionScanner: Sendable {
         guard value.directory == directory.path, FirmwareLibraryValidation.identifier(value.profileID),
               library == libraryRoot.path,
               value.libraryRoot == nil || value.libraryRoot == library,
-              value.instanceStorage.sessionRoot == nil || value.instanceStorage.sessionRoot == directory.path,
-              value.instanceStorage.profileID == nil || value.instanceStorage.profileID == value.profileID else {
+              value.instanceStorage.sessionRoot == directory.path,
+              value.instanceStorage.profileID == value.profileID else {
             throw SimulatorError.invalidSession("CLI 会话的目录、固件或固件库不匹配")
         }
         return ExternalSimulatorSession(directory: directory, sessionID: manifest.id,
@@ -102,8 +119,8 @@ nonisolated struct ExternalSessionScanner: Sendable {
         struct Binding: Decodable {
             let instanceID: UUID
             let libraryRoot: String?
-            let profileID: String?
-            let sessionRoot: String?
+            let profileID: String
+            let sessionRoot: String
         }
         let directory: String
         let profileID: String

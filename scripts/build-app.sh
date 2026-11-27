@@ -75,6 +75,100 @@ PY
 # certificate, timestamp service, Developer ID account or notarization service.
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 /usr/bin/codesign --verify --deep --strict "$app"
-rm -rf -- "$final_app"
-azki_publish_app "$app" "$final_app"
+python3 -B - "$app" "$final_app" <<'PY_PUBLISH_APP'
+import ctypes
+import fcntl
+import os
+import pathlib
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def directory_info(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"App output must be a real directory: {path}")
+    return info
+
+
+def verify_app(path):
+    if directory_info(path) is None:
+        raise FileNotFoundError(path)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", path], check=True)
+
+
+def swap_apps(first, second):
+    # RENAME_SWAP leaves the old app at the staging path as the backup.
+    swap = ctypes.CDLL(None, use_errno=True).renamex_np
+    swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    swap.restype = ctypes.c_int
+    if swap(os.fsencode(first), os.fsencode(second), 0x00000002) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), second)
+
+
+def publish_app(source, target):
+    output = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(output, fcntl.LOCK_EX)
+        old = directory_info(target)
+        staging_parent = target.parent.parent
+        if (staging_parent.stat().st_dev != os.fstat(output).st_dev
+                or not os.access(staging_parent, os.W_OK | os.X_OK)):
+            staging_parent = target.parent
+        work = pathlib.Path(tempfile.mkdtemp(prefix=".atlas-app-", dir=staging_parent))
+        staged = work / target.name
+        preserve_backup = False
+        try:
+            subprocess.run(["/usr/bin/ditto", "--norsrc", "--noextattr", "--noqtn", source, staged], check=True)
+            verify_app(staged)
+            replacement = staged.lstat()
+            try:
+                if old is None:
+                    staged.rename(target)
+                else:
+                    swap_apps(staged, target)
+                verify_app(target)
+            except BaseException:
+                preserve_backup = old is not None and os.path.samestat(old, staged.lstat())
+                current = directory_info(target)
+                if preserve_backup:
+                    if current is None:
+                        staged.rename(target)
+                    elif os.path.samestat(replacement, current):
+                        swap_apps(staged, target)
+                    else:
+                        raise OSError(f"App output changed during rollback: {target}")
+                elif old is None and current is not None and os.path.samestat(replacement, current):
+                    target.rename(staged)
+                preserve_backup = False
+                raise
+        finally:
+            if preserve_backup:
+                print(f"App rollback failed. Previous app retained at {staged}", file=sys.stderr)
+            else:
+                shutil.rmtree(work)
+    finally:
+        os.close(output)
+
+
+def interrupt(signum, _frame):
+    raise InterruptedError(f"App publication interrupted by signal {signum}")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGHUP, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        publish_app(*map(pathlib.Path, sys.argv[1:]))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise SystemExit(str(error))
+PY_PUBLISH_APP
 printf '%s\n' "$final_app"

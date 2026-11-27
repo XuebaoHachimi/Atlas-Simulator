@@ -724,8 +724,30 @@ class Firmware:
 _UNREAD_HEAD = object()
 
 
+def _acquire_storage_lock(root):
+    directory = _directory_fd(root, private=True)
+    try:
+        fd = os.open(".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     0o600, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1 or info.st_size != 0):
+                raise ValueError("Invalid instance storage lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if (not os.path.samestat(info, os.stat(".lock", dir_fd=directory, follow_symlinks=False))
+                    or not os.path.samestat(os.fstat(directory), os.lstat(root))):
+                raise ValueError("Instance storage lock changed")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    finally:
+        os.close(directory)
+
+
 class InstanceStorage:
-    def __init__(self, root: Path, *, max_revisions=MAX_REVISIONS):
+    def __init__(self, root: Path, *, max_revisions=MAX_REVISIONS, held_lock=None):
         if type(max_revisions) is not int or not 1 <= max_revisions <= 32:
             raise ValueError("Snapshot retention limit must be 1..32")
         self.max_revisions = max_revisions
@@ -740,16 +762,9 @@ class InstanceStorage:
             raise ValueError("实例数据的身份记录无效")
         # A restore that skipped hidden files or empty folders must not brick
         # the instance: the lock file and revision folder are recreated.
-        self.lock = os.open(self.root / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self.lock = _acquire_storage_lock(self.root) if held_lock is None else os.dup(held_lock)
         try:
-            (self.root / "revisions").mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        except BaseException:
-            os.close(self.lock); raise
-        try:
-            _private(self.root / ".lock")
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (self.root / "revisions").mkdir(mode=0o700, exist_ok=True)
         except BaseException:
             os.close(self.lock); raise
         self.active = None
@@ -1650,6 +1665,21 @@ def public_instance_identity(library_root, instance_id):
     return result
 
 
+def _prepare_store(library_root, session_root, instance_id, model):
+    from .maintenance import MaintenanceError, instance_owner_active, reset_instance
+    result = reset_instance(library_root, instance_id, preparing_session=session_root)
+    if not result.get("active"):
+        store = _open_or_create(_instance_root(library_root, instance_id), model)
+        try:
+            if not instance_owner_active(store.root.parent, preparing_session=session_root):
+                return store
+        except BaseException:
+            store.close()
+            raise
+        store.close()
+    raise MaintenanceError("instance_busy", "此实例正被另一个操作使用，请稍后重试")
+
+
 def prepare_session_storage(library_root, session_root, instance_id, plan, *,
                             virtual_key_file=None, virtual_key_sha256=None, virtual_serial=None, virtual_address=None,
                             bluetooth_mode="virtual", esp32_ready_file=None):
@@ -1684,13 +1714,10 @@ def prepare_session_storage(library_root, session_root, instance_id, plan, *,
     firmware = _firmware(plan, capability)
     identity_model = (virtual_profile(firmware.profile) or (None, firmware.model))[1]
     requested_identity = requested_virtual_identity(virtual_serial, virtual_address, identity_model)
-    root = _instance_root(library_root, instance_id)
     # An interrupted earlier run (crash, forced quit, lost receipt) is settled
     # here rather than refusing the start: a healthy stopped run is committed,
     # anything else rolls back to the last committed snapshot.
-    from .maintenance import reset_instance
-    reset_instance(library_root, instance_id)
-    store = _open_or_create(root, firmware.model)
+    store = _prepare_store(library_root, session_root, instance_id, firmware.model)
     working = session_root / "instance-data"
     try:
         if store.info["model"] != firmware.model:
@@ -2035,7 +2062,7 @@ def _virtual_result(session, binding):
     return raw, digest
 
 
-def finish_session_storage(library_root, session_root, instance_id):
+def finish_session_storage(library_root, session_root, instance_id, *, held_lock=None):
     """Publish only after host-owned cleanup and exact run-result validation.
 
     Success means one crash-consistent NAND/OOB/optional NOR/private-state revision, not a
@@ -2081,7 +2108,7 @@ def finish_session_storage(library_root, session_root, instance_id):
     if VIRTUAL_SHA in binding:
         receipt.update(virtualPeerStateSchema=1, virtualPeerStateSHA256=virtual_sha,
                        virtualPeerEnabled=binding.get("virtualPeerEnabled", False))
-    store = InstanceStorage(_instance_root(library_root, instance_id))
+    store = InstanceStorage(_instance_root(library_root, instance_id), held_lock=held_lock)
     held = []
     try:
         # Finish is retried when a stopped app/helper loses the final receipt.
