@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 from threading import Thread
 import time
@@ -46,6 +47,44 @@ class Deadline:
 
 def path(value):
     return Path(os.path.abspath(Path(value).expanduser()))
+
+
+def _case_insensitive(location):
+    if sys.platform != "darwin":
+        return False
+    try:
+        # Darwin's <sys/unistd.h> defines _PC_CASE_SENSITIVE as 11.
+        return os.pathconf(location, os.pathconf_names.get("PC_CASE_SENSITIVE", 11)) == 0
+    except OSError:
+        return False
+
+
+def path_contains(directory, target):
+    """Compare lexical and resolved paths using the filesystem's directory identities."""
+    def ancestors(location):
+        for ancestor in (location, *location.parents):
+            try:
+                info = ancestor.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            yield ancestor, info, location.relative_to(ancestor).parts
+
+    directory, target = path(directory), path(target)
+    bases = tuple(dict.fromkeys((directory, directory.resolve())))
+    targets = tuple(dict.fromkeys((target, target.resolve())))
+    if any(candidate.is_relative_to(base) for base in bases for candidate in targets):
+        return True
+    target_ancestors = [entry for candidate in targets for entry in ancestors(candidate)]
+    for base in bases:
+        anchor, info, suffix = next(ancestors(base))
+        for _, target_info, remainder in target_ancestors:
+            if not os.path.samestat(info, target_info):
+                continue
+            prefix = remainder[:len(suffix)]
+            if prefix == suffix or (_case_insensitive(anchor)
+                    and tuple(part.casefold() for part in prefix) == tuple(part.casefold() for part in suffix)):
+                return True
+    return False
 
 
 @contextmanager

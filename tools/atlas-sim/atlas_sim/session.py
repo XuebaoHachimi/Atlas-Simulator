@@ -14,7 +14,8 @@ import stat
 import subprocess
 import sys
 
-from . import DIR_FLAGS, AtlasError, Deadline, local_json, open_regular, path, private_dir, reap_in_background, write_json
+from . import (DIR_FLAGS, AtlasError, Deadline, local_json, open_regular, path, path_contains, private_dir,
+               reap_in_background, write_json)
 from .client import MAX_MESSAGE, Client, is_uuid, socket_info, unix_path
 from .env import Environment
 from .registry import Registry, alias
@@ -359,10 +360,11 @@ class Simulator:
             return {"status": "not_started", "committed": False}
         if item["phase"] == "preparing" and not item.get("transaction_id"):
             raise AtlasError("unsafe_release", "Unfinished preparation has unverified files or storage; retaining the container")
+        protected = Path(item.get("container") or item["session"])
         requested_frame = tail_frame or item.get("tail_frame_requested")
         if requested_frame:
             frame_target = logs.destination_path(requested_frame)
-            if frame_target.resolve().is_relative_to(Path(item.get("container") or item["session"])):
+            if path_contains(protected, frame_target):
                 raise AtlasError("invalid_output", "Write the tail frame outside the owned session container", exit_code=2)
             if str(frame_target) != item.get("tail_frame_requested"):
                 item.pop("tail_frame", None)
@@ -371,18 +373,17 @@ class Simulator:
         if item.get("logs_requested"):
             archives.setdefault(str(logs.destination_path(item["logs_requested"])), None)
         destination = logs.destination_path(export_logs) if export_logs else None
-        if requested_frame:
-            destinations = [Path(name) for name in archives]
-            if destination is not None:
-                destinations.append(destination)
-            for archive in destinations:
+        destinations = [Path(name) for name in archives]
+        if destination is not None:
+            destinations.append(destination)
+        for archive in destinations:
+            if path_contains(protected, archive):
+                raise AtlasError("invalid_output", "Export outside the owned session container", exit_code=2)
+            if requested_frame:
                 self._check_output_overlap(frame_target, archive)
         if destination is not None:
             if self._known_unstarted(item) or item.get("never_started"):
                 raise AtlasError("archive_unavailable", "No run generation exists to archive")
-            protected = Path(item.get("container") or item["session"])
-            if destination.resolve().is_relative_to(protected):
-                raise AtlasError("invalid_output", "Export outside the owned session container", exit_code=2)
             if str(destination) not in archives and os.path.lexists(destination):
                 generation = item.get("stopped", {}).get("generation", item.get("generation"))
                 logs.verify_archive(destination, item["id"], generation, final=True, deadline=deadline)
@@ -397,7 +398,7 @@ class Simulator:
             rollback = self._rollback_receipt(item, env) if discard else None
             if phase not in _STOPPED_PHASES:
                 recovered = None
-                if self._known_unstarted(item):
+                if self._known_unstarted(item, deadline=deadline):
                     recovered = {"hostProcessRunning": False, "cleanup": "reaped", "never_started": True}
                 elif rollback or (item["commit_requested"] and item.get("instance_id")
                         and (item.get("helper_pid") or os.path.lexists(Path(item["session"]) / "developer-run.json"))):
@@ -409,7 +410,6 @@ class Simulator:
                     if item.get("tail_frame_requested") and not item.get("tail_frame") and not item.get("stop_requested"):
                         capture = vision.capture(env, client, item["tail_frame_requested"])
                         self._record_tail_frame(item, capture)
-                        self.registry.save_session(item)
                     self._stop(item, client, deadline)
                 self.registry.save_session(item)
             if item.get("tail_frame_requested") and not item.get("tail_frame"):
@@ -420,7 +420,6 @@ class Simulator:
                     raise AtlasError("tail_frame_unavailable", f"Cannot obtain the requested final frame: {error}",
                                      reason=getattr(error, "code", "frame_io")) from error
                 self._record_tail_frame(item, capture)
-                self.registry.save_session(item)
             transaction = item.get("transaction_id")
             if discard:
                 item["rollback_receipt"] = rollback
@@ -429,8 +428,13 @@ class Simulator:
             if item["commit_requested"] and item["instance_id"] and not item.get("commit_receipt") and not item.get("rollback_accepted"):
                 if not transaction:
                     raise AtlasError("commit_unverified", "Prepared transaction ID is missing")
-                receipt = env.call("instance-storage-finish", "--instance-id", item["instance_id"],
-                                   "--session", item["session"], timeout=deadline.check())
+                with ExitStack() as leases:
+                    if item.get("never_started"):
+                        _, session_fd = leases.enter_context(self._container_lease(protected, item))
+                        if self._has_run(session_fd) or not self._control_socket_idle(Path(item["session"]), session_fd):
+                            raise AtlasError("stop_unverified", "Run evidence appeared after the unstarted check")
+                    receipt = env.call("instance-storage-finish", "--instance-id", item["instance_id"],
+                                       "--session", item["session"], timeout=deadline.check())
                 if receipt.get("transactionID") != transaction or receipt.get("committed") is not True:
                     if receipt.get("committed") is False:
                         try:
@@ -491,11 +495,9 @@ class Simulator:
 
     @staticmethod
     def _check_output_overlap(frame, archive):
-        for frame_path in (frame, frame.resolve()):
-            for archive_path in (archive, archive.resolve()):
-                if frame_path.is_relative_to(archive_path) or archive_path.is_relative_to(frame_path):
-                    raise AtlasError("output_conflict", f"Tail frame and log archive paths overlap: {frame} and {archive}",
-                                     exit_code=2)
+        if path_contains(archive, frame) or path_contains(frame, archive):
+            raise AtlasError("output_conflict", f"Tail frame and log archive paths overlap: {frame} and {archive}",
+                             exit_code=2)
 
     @staticmethod
     def _tail_frame_sha256(target):
@@ -510,7 +512,11 @@ class Simulator:
         target = item["tail_frame_requested"]
         if capture.get("path") != target:
             raise AtlasError("tail_frame_conflict", "Captured frame path differs from the requested output")
-        item["tail_frame"] = {**capture, "png_sha256": self._tail_frame_sha256(target)}
+        if not isinstance(capture.get("png_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", capture["png_sha256"]):
+            raise AtlasError("tail_frame_conflict", "Capture did not return its encoded PNG digest")
+        item["tail_frame"] = capture
+        self.registry.save_session(item)
+        self._verify_tail_frame(item)
 
     def _verify_tail_frame(self, item):
         receipt = item.get("tail_frame")
@@ -536,10 +542,10 @@ class Simulator:
 
     @staticmethod
     def _has_run(session_fd):
-        return any(name in ("control.sock", "native-broker", "developer-run.json") or name.startswith(("m-", "run-"))
+        return any(name in ("native-broker", "developer-run.json") or name.startswith(("m-", "run-"))
                    for name in os.listdir(session_fd))
 
-    def _known_unstarted(self, item):
+    def _known_unstarted(self, item, *, deadline=None):
         if item.get("start_requested") or item["phase"] not in {"prepared", "preparing", "serving"}:
             return False
         pid = item.get("helper_pid")
@@ -552,16 +558,43 @@ class Simulator:
             return False
         try:
             root = self._container_root(item)
+        except (AtlasError, KeyError):
+            return False
+        token = item.get("helper_identity")
+        if pid is not None and token is not None and process_identity(pid) == token:
+            if not self._unstarted_helper(root, item, deadline):
+                return False
+            if deadline is None:
+                return True
+        session = Path(item["session"])
+        try:
             with self._container_lease(root, item) as (_, session_fd):
                 if self._has_run(session_fd):
                     return False
                 if pid is None:
-                    return True
+                    return not os.path.lexists(session / "control.sock")
                 current = process_identity(pid)
-                token = item.get("helper_identity")
-                return current is None or (token is not None and current != token)
+                return ((current is None or (token is not None and current != token))
+                        and self._control_socket_idle(session, session_fd))
         except (AtlasError, OSError, KeyError):
             return False
+
+    def _unstarted_helper(self, root, item, deadline):
+        # The serving Runtime holds its own shared lease until it exits.
+        with self._container_lease(root, item, shared_session=True) as (_, session_fd):
+            if self._has_run(session_fd):
+                return False
+            if deadline is None:
+                return True
+            session = Path(item["session"])
+            if not self._control_socket_idle(session, session_fd):
+                status = self.client_for(item).request("status", timeout=deadline.check())
+                if status.get("hostProcessRunning") is not False or status.get("runRoot") is not None:
+                    return False
+            if self._has_run(session_fd):
+                return False
+            self._retire(item, deadline)
+            return True
 
     @staticmethod
     def _control_socket_idle(session, session_fd):
@@ -666,7 +699,7 @@ class Simulator:
         return root
 
     @contextmanager
-    def _container_lease(self, root, item, *, allow_missing_session=False):
+    def _container_lease(self, root, item, *, allow_missing_session=False, shared_session=False):
         with ExitStack() as stack:
             fd = stack.enter_context(private_dir(root))
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -678,7 +711,8 @@ class Simulator:
             session_fd = None
             if not allow_missing_session or os.path.lexists(session):
                 session_fd = stack.enter_context(private_dir(session))
-                fcntl.flock(session_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_SH if shared_session else fcntl.LOCK_EX
+                fcntl.flock(session_fd, mode | fcntl.LOCK_NB)
                 info, live = os.fstat(session_fd), session.lstat()
                 if (info.st_dev, info.st_ino) != (live.st_dev, live.st_ino):
                     raise AtlasError("unsafe_release", "Session identity changed while acquiring its lease")
@@ -702,6 +736,16 @@ class Simulator:
             except json.JSONDecodeError:
                 prefix = b'{\n  "version": 1,\n  "id": "'
                 if prefix.startswith(data) or data.startswith(prefix):
+                    partial = data.decode(errors="surrogateescape")
+                    decoder = json.JSONDecoder()
+                    for field in re.finditer(r'[{,]\s*"(id|directory)"\s*:\s*', partial):
+                        try:
+                            value, _ = decoder.raw_decode(partial, field.end())
+                        except json.JSONDecodeError:
+                            continue  # This field itself was interrupted.
+                        if ((field[1] == "id" and (not is_uuid(value) or item.get("id") not in (None, value)))
+                                or (field[1] == "directory" and value != item["session"])):
+                            raise AtlasError("unsafe_release", f"Staged descriptor {field[1]} does not match: {name}")
                     return  # Runtime's atomic write may have been interrupted.
             else:
                 if (isinstance(descriptor, dict) and type(descriptor.get("version")) is int
@@ -785,19 +829,20 @@ class Simulator:
         if session_fd is None:
             return
         entries = os.listdir(session_fd)
-        for name in entries:
-            if name == "session.json":
-                self._verify_stage_file(session_fd, name, MAX_MESSAGE)
-            elif _STAGE_DESCRIPTOR.fullmatch(name):
-                self._verify_staged_descriptor(session_fd, name, item)
-            else:
-                raise AtlasError("unsafe_release", f"Unexpected entry in unfinished session: {name}")
         if "session.json" in entries:
-            descriptor = Client(item["session"], expected_id=item.get("id")).descriptor
-            if "instanceStorage" in descriptor:
+            self._verify_stage_file(session_fd, "session.json", MAX_MESSAGE)
+            client = Client(item["session"], expected_id=item.get("id"))
+            if "instanceStorage" in client.descriptor:
                 raise AtlasError("unsafe_release", "Unfinished descriptor references prepared storage")
+            item = {**item, "id": client.id}
         elif item.get("id"):
             raise AtlasError("unsafe_release", "Registered session descriptor is missing")
+        for name in entries:
+            if name == "session.json":
+                continue
+            if not _STAGE_DESCRIPTOR.fullmatch(name):
+                raise AtlasError("unsafe_release", f"Unexpected entry in unfinished session: {name}")
+            self._verify_staged_descriptor(session_fd, name, item)
 
     def _verify_partial_preparation(self, root, item, root_fd, session_fd):
         """Check the exact container under Runtime-compatible exclusive leases."""
@@ -841,16 +886,20 @@ class Simulator:
         with self._container_lease(root, item, allow_missing_session=unprepared) as (root_fd, session_fd):
             if unprepared:
                 self._verify_partial_preparation(root, item, root_fd, session_fd)
+            never_started = item.get("never_started") is True
+            if never_started and session_fd is not None and self._has_run(session_fd):
+                raise AtlasError("unsafe_release", "Run evidence appeared after unstarted storage settlement")
             session = Path(item["session"])
             if os.path.lexists(session / "control.sock"):
                 try:
                     if not self._control_socket_idle(session, session_fd):
                         raise ValueError("Helper socket still has a listener")
-                    env = self.env.pinned(item["environment"])
-                    completed_run = self._verified_completion_run(item, env, self.client_for(item))
-                    observed_run = item.get("stopped", {}).get("runRoot")
-                    if observed_run is not None and observed_run != str(completed_run):
-                        raise ValueError("Host completion differs from the stopped run")
+                    if not (never_started and item.get("start_requested") is False):
+                        env = self.env.pinned(item["environment"])
+                        completed_run = self._verified_completion_run(item, env, self.client_for(item))
+                        observed_run = item.get("stopped", {}).get("runRoot")
+                        if observed_run is not None and observed_run != str(completed_run):
+                            raise ValueError("Host completion differs from the stopped run")
                 except (AtlasError, OSError, ValueError, KeyError, TypeError) as error:
                     raise AtlasError("unsafe_release", f"Cannot release the remaining helper socket: {error}") from error
             if sys.version_info >= (3, 11):

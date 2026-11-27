@@ -108,9 +108,11 @@ def metrics(frame):
 def save_capture(frame, output, *, mask=False, black=False):
     _, width, height, rgb = frame
     pixels = masked(rgb, width, height, transparent=not black) if mask else rgb
+    encoded = png(width, height, pixels, alpha=mask and not black)
+    receipt = {"path": str(path(output)), "png_sha256": hashlib.sha256(encoded).hexdigest()}
     with atomic_output(output) as stream:
-        stream.write(png(width, height, pixels, alpha=mask and not black))
-    return str(path(output))
+        stream.write(encoded)
+    return receipt
 
 
 def capture(env, client, output, *, mask=False, timeout=10):
@@ -119,7 +121,7 @@ def capture(env, client, output, *, mask=False, timeout=10):
     frame = stable_frame(env, client)
     if identity(client, deadline.check())[:2] != (sid, generation):
         raise AtlasError("stale_generation", "Session generation changed during screenshot")
-    return {"path": save_capture(frame, output, mask=mask), "session_id": sid, "generation": generation, **metrics(frame)}
+    return {**save_capture(frame, output, mask=mask), "session_id": sid, "generation": generation, **metrics(frame)}
 
 
 def wait_frame(env, client, *, changed=False, baseline=None, timeout=30, output=None, mask=False):
@@ -151,7 +153,7 @@ def wait_frame(env, client, *, changed=False, baseline=None, timeout=30, output=
                 elif (changed and after != before) or (not changed and result["non_black_ratio"] > 0):
                     result.update(status="changed" if changed else "non_black", session_id=sid, generation=generation)
                     if output:
-                        result["path"] = save_capture(frame, output, mask=mask)
+                        result.update(save_capture(frame, output, mask=mask))
                     return result
         deadline.pause(.1)
 

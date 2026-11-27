@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from . import AtlasError, Deadline, local_json, open_regular, path, private_dir, write_json
+from . import AtlasError, Deadline, local_json, open_regular, path, path_contains, private_dir, write_json
 from .client import is_uuid
 
 NAMES = ("uart0.log", "uart1.log", "uart2.log", "qemu.log", "stderr.log", "virtual-peer.log", "adapter-runner.log")
@@ -321,7 +321,7 @@ def publish_directory(source, target):
 def export(client, status, destination, *, deadline=None, expected=None):
     destination = destination_path(destination)
     protected = client.root.parent if client.expected_pid is not None else client.root
-    if destination.resolve().is_relative_to(protected):
+    if path_contains(protected, destination):
         raise AtlasError("invalid_output", "Export outside the session directory", exit_code=2)
     generation = status.get("generation")
     if type(generation) is not int:

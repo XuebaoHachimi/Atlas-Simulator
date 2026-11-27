@@ -8,7 +8,7 @@ import struct
 import tempfile
 from pathlib import Path
 
-from . import AtlasError, atomic_output, local_json, open_regular, path, private_dir, write_json
+from . import AtlasError, atomic_output, local_json, open_regular, path, path_contains, private_dir, write_json
 from . import logs, vision
 
 REGISTERS = ("BFAR", "CFSR", "PC", "LR")
@@ -157,7 +157,7 @@ def _run_frame(env, client, fd):
 
 def _save_retained_frame(env, client, state, output, fd, *, mask):
     frame, filename = _run_frame(env, client, fd)
-    return {"source": filename, "path": vision.save_capture(frame, output, mask=mask),
+    return {"source": filename, **vision.save_capture(frame, output, mask=mask),
             "session_id": client.id, "generation": state.get("generation"), **vision.metrics(frame)}
 
 
@@ -243,7 +243,7 @@ def _existing_report(destination, session_id, state, elf):
 
 def crash_report(env, client, state, destination, *, elf=None):
     destination = logs.destination_path(destination)
-    if destination.resolve().is_relative_to(client.root.parent if client.expected_pid is not None else client.root):
+    if path_contains(client.root.parent if client.expected_pid is not None else client.root, destination):
         raise AtlasError("invalid_output", "Write crash evidence outside the session directory", exit_code=2)
     generation = state.get("generation")
     if type(generation) is not int:

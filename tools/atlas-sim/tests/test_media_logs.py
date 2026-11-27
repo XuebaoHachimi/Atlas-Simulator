@@ -238,6 +238,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(shot["frame_sha256"], hashlib.sha256(pixels).hexdigest())
         self.assertEqual(shot["non_black_ratio"], 1)
         data = output.read_bytes()
+        self.assertEqual(shot["png_sha256"], hashlib.sha256(data).hexdigest())
         self.assertEqual(data[25], 6)
         frame = zlib.decompress(data[41:41 + struct.unpack_from(">I", data, 33)[0]])
         self.assertEqual(frame[:5], b"\x00" * 5)

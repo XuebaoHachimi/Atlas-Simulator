@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import threading
@@ -12,7 +14,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from support import environment, fixture, make_session, private_file
-from atlas_sim import AtlasError, Deadline, write_json
+from atlas_sim import AtlasError, Deadline, atomic_output, path_contains, private_dir, write_json
 from atlas_sim import logs, snapshots, vision
 from atlas_sim.client import Client, unix_path
 from atlas_sim.session import Simulator, _start, reserve
@@ -126,8 +128,7 @@ class LifecycleTests(unittest.TestCase):
 
         def capture(_env, _client, output):
             self.order.append("frame")
-            private_file(Path(output).parent, Path(output).name, vision.png(1, 1, bytes(3)))
-            return {"path": str(output)}
+            return vision.save_capture((2, 1, 1, bytes(3)), output)
 
         export = logs.export
         with patch("atlas_sim.vision.capture", side_effect=capture), \
@@ -364,14 +365,49 @@ class LifecycleTests(unittest.TestCase):
             finish.assert_not_called()
         self.client.request.assert_not_called()
 
+    def test_output_preflight_detects_case_insensitive_aliases(self):
+        archive = self.root / "out"
+        archive.mkdir(mode=0o700)
+        uppercase = self.root / "OUT"
+        if not uppercase.exists() or not uppercase.samefile(archive):
+            self.skipTest("Temporary directory is on a case-sensitive volume")
+        container = Path(self.item["container"])
+        aliased_container = container.with_name(container.name.upper())
+        outside = self.root / "outside.png"
+        outside.touch()
+        inside_link = container / "link.png"
+        inside_link.symlink_to(outside)
+        cases = (
+            ({"tail_frame": uppercase / "last.png", "export_logs": archive}, "output_conflict"),
+            ({"tail_frame": uppercase / "MISSING" / "last.png", "export_logs": archive / "missing"}, "output_conflict"),
+            ({"tail_frame": aliased_container / "SESSION" / "last.png"}, "invalid_output"),
+            ({"tail_frame": aliased_container / "LINK.PNG"}, "invalid_output"),
+            ({"export_logs": aliased_container / "SESSION" / "logs"}, "invalid_output"),
+        )
+        with patch("atlas_sim.env.Environment.call") as finish:
+            for paths, code in cases:
+                with self.subTest(paths=paths), self.assertRaises(AtlasError) as err:
+                    self.sim.down("band", commit=True, **paths)
+                self.assertEqual(err.exception.code, code)
+            finish.assert_not_called()
+        self.client.request.assert_not_called()
+        self.assertNotIn("commit_requested", self.sim.registry.session("band"))
+
+    def test_nonexistent_path_suffixes_follow_volume_case_sensitivity(self):
+        parent = self.root / "out"
+        target = self.root / "OUT" / "last.png"
+        for insensitive in (False, True):
+            with self.subTest(insensitive=insensitive), patch("atlas_sim._case_insensitive", return_value=insensitive):
+                self.assertIs(path_contains(parent, target), insensitive)
+                self.assertFalse(path_contains(parent, self.root / "outsider" / "last.png"))
+
     def test_reused_tail_frame_must_match_digest_even_if_png_still_exists(self):
         output = self.root / "tail.png"
         expected = vision.png(1, 1, b"\x00\x00\x00")
         replacement = vision.png(1, 1, b"\xff\xff\xff")
 
         def capture(_env, _client, target):
-            private_file(Path(target).parent, Path(target).name, expected)
-            return {"path": str(target)}
+            return vision.save_capture((2, 1, 1, bytes(3)), target)
 
         with patch("atlas_sim.vision.capture", side_effect=capture):
             stopped = self.sim.down("band", tail_frame=output)
@@ -392,6 +428,36 @@ class LifecycleTests(unittest.TestCase):
             private_file(output.parent, output.name, expected)
             self.assertTrue(self.sim.down("band", commit=True)["committed"])
         self.assertFalse(self.raw_log.exists())
+
+    def test_tail_frame_receipt_does_not_adopt_a_concurrent_replacement(self):
+        output = self.root / "tail.png"
+        width, height = self.client.geometry
+        pixels = bytes(width * height * 3)
+        expected = vision.png(width, height, pixels)
+        replacement = vision.png(1, 1, b"\xff\xff\xff")
+
+        @contextmanager
+        def replace_after_publish(destination):
+            with atomic_output(destination) as original:
+                yield original
+            with atomic_output(destination) as other_writer:
+                other_writer.write(replacement)
+
+        with patch("atlas_sim.vision.atomic_output", side_effect=replace_after_publish), \
+             patch("atlas_sim.vision.stable_frame", return_value=(2, width, height, pixels)), \
+             patch("atlas_sim.env.Environment.call") as finish:
+            with self.assertRaises(AtlasError) as err:
+                self.sim.down("band", commit=True, tail_frame=output)
+            self.assertEqual(err.exception.code, "tail_frame_conflict")
+            with self.assertRaisesRegex(AtlasError, "recorded PNG receipt"):
+                self.sim.down("band", commit=True)
+            finish.assert_not_called()
+        self.assertEqual(output.read_bytes(), replacement)
+        item = self.sim.registry.session("band")
+        self.assertNotIn("stop_requested", item)
+        self.assertEqual(item["tail_frame"]["png_sha256"], hashlib.sha256(expected).hexdigest())
+        self.assertTrue(self.raw_log.exists())
+        self.assertTrue(all(call.args[0] == "status" for call in self.client.request.call_args_list))
 
     def test_tail_frame_tampering_during_helper_exit_blocks_container_release(self):
         output = self.root / "tail.png"
@@ -546,6 +612,67 @@ class LifecycleTests(unittest.TestCase):
             release.assert_called_once()
         finish.assert_called_once()
         self.client.request.assert_not_called()
+
+    def test_idle_listening_helper_exits_before_unstarted_storage_settlement(self):
+        self.raw_log.unlink()
+        self.raw_log.parent.rmdir()
+        session = Path(self.item["session"])
+        pid = 91234
+        token = {"uid": os.getuid(), "launch": "python serve " + str(session)}
+        self.item.update(phase="serving", helper_pid=pid, helper_identity=token, start_requested=False)
+        self.sim.registry.save_session(self.item)
+        alive = True
+
+        def process_identity(_pid):
+            return token if alive else None
+
+        with private_dir(session) as helper_lease, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            fcntl.flock(helper_lease, fcntl.LOCK_SH)
+            node = session / "control.sock"
+            server.bind(str(node))
+            node.chmod(0o600)
+            server.listen(4)
+
+            def terminate(actual_pid, sig):
+                nonlocal alive
+                self.assertEqual((actual_pid, sig), (pid, signal.SIGTERM))
+                self.client.request.assert_called_once()
+                self.assertEqual(self.client.request.call_args.args, ("status",))
+                server.close()  # Keep a stale socket node to exercise release too.
+                fcntl.flock(helper_lease, fcntl.LOCK_UN)
+                alive = False
+
+            def settle(action, *args, **kwargs):
+                self.assertEqual(action, "instance-storage-finish")
+                self.assertFalse(alive)
+                with private_dir(session) as check, self.assertRaises(BlockingIOError):
+                    fcntl.flock(check, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return self._write_rollback()
+
+            self.client.request.return_value = {"hostProcessRunning": False, "cleanup": None, "runRoot": None}
+            with patch("atlas_sim.session.process_identity", side_effect=process_identity), \
+                 patch("atlas_sim.session.os.kill", side_effect=terminate) as kill, \
+                 patch("atlas_sim.env.Environment.call", side_effect=settle) as finish:
+                self.raw_log.parent.mkdir(mode=0o700)
+                self.assertFalse(self.sim._known_unstarted(self.item, deadline=Deadline(1)))
+                self.raw_log.parent.rmdir()
+                with self.assertRaises(AtlasError) as unavailable:
+                    self.sim.down("band", commit=True, export_logs=self.root / "no-run")
+                self.assertEqual(unavailable.exception.code, "archive_unavailable")
+                kill.assert_not_called()
+                with self.assertRaises(AtlasError) as rolled:
+                    self.sim.down("band", commit=True, timeout=2)
+                self.assertEqual(rolled.exception.code, "storage_rolled_back")
+                self.assertTrue(self.sim.registry.session("band")["never_started"])
+                self.raw_log.parent.mkdir(mode=0o700)
+                with self.assertRaisesRegex(AtlasError, "Run evidence appeared"):
+                    self.sim.down("band", discard=True)
+                self.assertTrue(self.raw_log.parent.is_dir())
+                self.raw_log.parent.rmdir()
+                self.assertEqual(self.sim.down("band", discard=True)["status"], "rolled_back")
+                kill.assert_called_once()
+                finish.assert_called_once()
+        self.assertFalse(session.parent.exists())
 
     def test_durable_rollback_with_helper_gone_requires_verified_host_completion(self):
         self._write_rollback()
@@ -768,6 +895,39 @@ class PreparationTests(unittest.TestCase):
                 runtime.assert_not_called()
             self.assertEqual(node.read_bytes(), evidence)
             self.assertEqual(registry.session(item["alias"])["phase"], "preparing")
+
+    def test_truncated_descriptor_checks_every_complete_identity_field(self):
+        for field in ("id", "directory", None):
+            with self.subTest(field=field):
+                root, _, identity = reserve()
+                session = root / "session"
+                descriptor = make_session(session)
+                item = {"alias": "band", "instance_id": self.instance["uuid"], "borrowed": False,
+                        "phase": "preparing", "container": str(root), "container_identity": identity,
+                        "session": str(session), "environment": self.sim.env.pins()}
+                # When session.json exists, its verified id binds the staged update even
+                # if preparation was interrupted before the registry recorded the ID.
+                values = {"version": 1, "id": descriptor["id"], "directory": str(session)}
+                if field == "id":
+                    values["id"] = self.instance["uuid"]
+                elif field == "directory":
+                    values["directory"] = str(self.root / 'foreign "workspace"')
+                    (session / "session.json").unlink()
+                stage = ".session.json." + "a" * 32
+                payload = json.dumps(values, indent=2).removesuffix("\n}").encode() + b',\n  "socket": "control'
+                if field == "directory":
+                    payload = payload.replace(b'\n  "directory":', b' "directory" :')
+                private_file(session, stage, payload)
+                self.sim.registry.claim_session(item)
+                if field:
+                    with self.assertRaises(AtlasError) as err:
+                        self.sim.down("band")
+                    self.assertEqual(err.exception.code, "unsafe_release")
+                    self.assertEqual((session / stage).read_bytes(), payload)
+                    self.sim.registry.remove_session(item)
+                else:
+                    self.assertEqual(self.sim.down("band")["status"], "not_started")
+                    self.assertFalse(root.exists())
 
     def test_partial_recovery_checks_pending_owner_and_exclusive_leases(self):
         container, _, identity = reserve()
