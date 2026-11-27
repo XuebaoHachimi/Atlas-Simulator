@@ -33,7 +33,7 @@ TOOLS = {item["name"]: item for item in (
          {**SESSION, **DISPLAY, "changed": BOOL, "timeout": NUMBER, "baseline": {"type": "object"}}),
     tool("tap", "Tap device pixels or percentages", {**SESSION, **XY}, "x", "y"),
     tool("swipe", "Swipe between two device points", {**SESSION, **XYXY}, "x1", "y1", "x2", "y2"),
-    tool("logs", "Read a log from byte zero when supported", {**SESSION, "name": STRING}),
+    tool("logs", "Save a log snapshot and return its path, digest and bounded preview", {**SESSION, "name": STRING}),
     tool("wait_log", "Wait for a regular expression in one log", {**SESSION, **REGEX}, "regex"),
     tool("pkg_install", "Install and optionally select a watchface using verified guest receipts",
          {**SESSION, "source": STRING, "select": BOOL, "identifier": STRING, "timeout": NUMBER}, "source"),
@@ -77,7 +77,7 @@ def invoke(simulator, name, arguments):
         return packages.install(env, client, **kwargs)
     state = simulator.status(target)
     if name == "logs":
-        return logs.read(client, state, **kwargs)
+        return logs.preview(client, state, env.home, **kwargs)
     if name == "wait_log":
         return logs.wait_log(client, state, **kwargs)
     return debug.crash_report(env, client, state, **kwargs)

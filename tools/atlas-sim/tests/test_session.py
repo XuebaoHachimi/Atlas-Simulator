@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,8 +8,9 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
-from support import environment, fixture, make_session
-from atlas_sim import AtlasError, Deadline
+from support import environment, fixture, make_session, private_file
+from atlas_sim import AtlasError, Deadline, write_json
+from atlas_sim import logs, snapshots
 from atlas_sim.client import Client, unix_path
 from atlas_sim.session import Simulator, _start, reserve
 
@@ -91,15 +93,21 @@ class LifecycleTests(unittest.TestCase):
                      "session": str(self.root / "session"), "environment": self.sim.env.pins(),
                      "gdb": {"enabled": False, "port": None, "wait": False}}
         self.sim.registry.save_session(self.item)
-        self.client = MagicMock()
-        self.client.request.side_effect = lambda *args, **kwargs: {"hostProcessRunning": False, "cleanup": "reaped"}
+        session = self.root / "session"
+        run = session / "m-000000000000"
+        run.mkdir(mode=0o700)
+        self.raw_log = run / "uart0.log"
+        private_file(run, self.raw_log.name, b"full log")
+        self.reaped = {"hostProcessRunning": False, "cleanup": "reaped", "generation": 5, "runRoot": str(run)}
+        self.client = Client(session)
+        self.client.request = MagicMock(return_value=self.reaped)
         self.sim.client_for = MagicMock(return_value=self.client)
         self.order = []
 
     def test_down_orders_final_frame_reap_verified_commit_archive_and_release(self):
         def request(cmd, **kwargs):
             self.order.append(cmd)
-            return {"hostProcessRunning": False, "cleanup": "reaped" if cmd == "status" else None}
+            return {**self.reaped, "cleanup": "reaped" if cmd == "status" else None}
 
         self.client.request.side_effect = request
         def commit(_env, action, *args, **kwargs):
@@ -108,9 +116,10 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(_env.pins(), self.item["environment"])
             return {"ok": True, "transactionID": self.transaction, "committed": True}
 
+        export = logs.export
         with patch("atlas_sim.vision.capture", side_effect=lambda *_a, **_k: self.order.append("frame") or {"path": "frame"}), \
              patch("atlas_sim.env.Environment.call", autospec=True, side_effect=commit), \
-             patch("atlas_sim.logs.export", side_effect=lambda *_a, **_k: self.order.append("export") or {"complete": True}), \
+             patch("atlas_sim.logs.export", side_effect=lambda *a, **k: self.order.append("export") or export(*a, **k)), \
              patch.object(self.sim, "_retire", side_effect=lambda *_: self.order.append("retire")), \
              patch.object(self.sim, "_release", side_effect=lambda *_: self.order.append("release")):
             result = self.sim.down("band", commit=True, tail_frame=self.root / "tail.png", export_logs=self.root / "logs")
@@ -143,9 +152,17 @@ class LifecycleTests(unittest.TestCase):
         self.client.request.assert_called_once()
 
     def test_failed_archive_preserves_committed_receipt_for_retry(self):
+        export = logs.export
+        attempts = 0
+        def transient(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise AtlasError("permission", "archive failed")
+            return export(*args, **kwargs)
+
         with patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction,
-                   "committed": True}) as commit, patch("atlas_sim.logs.export",
-                   side_effect=[AtlasError("permission", "archive failed"), {"complete": True}]) as archive, \
+                   "committed": True}) as commit, patch("atlas_sim.logs.export", side_effect=transient) as archive, \
              patch.object(self.sim, "_retire") as retire, patch.object(self.sim, "_release"):
             with self.assertRaises(AtlasError):
                 self.sim.down("band", commit=True, export_logs=self.root / "logs")
@@ -168,11 +185,188 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(up.call_args.args[1]["uuid"], self.instance["uuid"])
 
     def test_attached_handle_is_never_stopped_or_committed(self):
-        self.item.update(alias="gui", borrowed=True, instance_id=None, transaction_id=None)
-        self.sim.registry.save_session(self.item)
+        directory = self.root / "gui"
+        descriptor = make_session(directory)
+        item = {**self.item, "alias": "gui", "borrowed": True, "instance_id": None,
+                "transaction_id": None, "id": descriptor["id"], "session": str(directory)}
+        self.sim.registry.attach(item)
         with self.assertRaisesRegex(AtlasError, "can only be detached"):
             self.sim.down("gui", commit=True)
         self.assertTrue(self.sim.detach("gui")["borrowed"])
+        self.client.request.assert_not_called()
+
+    def test_stop_received_then_interrupted_resumes_durable_commit_and_archive(self):
+        destination = self.root / "resumed-logs"
+        service = {"stopped": False, "stops": 0}
+
+        def request(command, **kwargs):
+            if command == "stop":
+                persisted = self.sim.registry.session("band")
+                self.assertIs(persisted["commit_requested"], True)
+                self.assertEqual(persisted["archives"], {str(destination): None})
+                service.update(stopped=True, stops=service["stops"] + 1)
+                raise KeyboardInterrupt
+            self.assertTrue(service["stopped"])
+            return self.reaped
+
+        self.client.request.side_effect = request
+        with self.assertRaises(KeyboardInterrupt):
+            self.sim.down("band", commit=True, export_logs=destination)
+        resumed = Simulator(self.sim.env)
+        resumed.client_for = self.sim.client_for
+        with patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction,
+                   "committed": True}) as finish, patch.object(resumed, "_retire"), patch.object(resumed, "_release"):
+            result = resumed.down("band")
+        self.assertEqual(service["stops"], 1)
+        finish.assert_called_once()
+        self.assertIs(result["committed"], True)
+        self.assertEqual((destination / "uart0.log").read_bytes(), b"full log")
+        self.assertEqual(result["logs"]["generation"], 5)
+
+    def test_rechecks_every_archive_after_helper_exits_before_release(self):
+        first, second = self.root / "first", self.root / "second"
+        verify = logs.verify_archive
+
+        def after_helper(*_):
+            (first / "uart0.log").write_bytes(b"tampered")
+
+        with patch("atlas_sim.env.Environment.call", return_value={"transactionID": self.transaction,
+                   "committed": True}), patch.object(self.sim, "_retire", side_effect=AtlasError("temporary", "busy")), \
+             patch.object(self.sim, "_release") as release:
+            with self.assertRaisesRegex(AtlasError, "busy"):
+                self.sim.down("band", commit=True, export_logs=first)
+            release.assert_not_called()
+        with patch.object(self.sim, "_retire", side_effect=after_helper), patch.object(self.sim, "_release") as release, \
+             patch("atlas_sim.logs.verify_archive", wraps=verify) as checked:
+            with self.assertRaisesRegex(AtlasError, "archive bytes differ"):
+                self.sim.down("band", export_logs=second)
+            release.assert_not_called()
+        self.assertGreaterEqual(len(checked.call_args_list), 3)
+        self.assertEqual(set(self.sim.registry.session("band")["archives"]), {str(first), str(second)})
+        self.assertEqual(self.raw_log.read_bytes(), b"full log")
+
+    def _write_rollback(self, **overrides):
+        session = Path(self.item["session"])
+        previous = "r-" + "c" * 32
+        binding = {"available": True, "transactionID": self.transaction, "instanceID": self.item["instance_id"],
+                   "sessionRoot": str(session), "libraryRoot": str(self.sim.env.library), "previousRevision": previous}
+        receipt = {"ok": True, "version": 1, "instanceID": self.item["instance_id"], "transactionID": self.transaction,
+                   "committed": False, "previousRevision": previous, "revision": previous,
+                   "consistency": "previous-snapshot-preserved", **overrides}
+        write_json(session / "instance-storage.json", binding)
+        write_json(session / "instance-storage-result.json", receipt)
+        return receipt
+
+    def test_durable_rollback_can_archive_and_release_by_explicit_discard(self):
+        receipt = self._write_rollback()
+        destination = self.root / "rollback-logs"
+        with patch("atlas_sim.env.Environment.call", return_value=receipt) as finish, \
+             patch.object(self.sim, "_retire") as retire, patch.object(self.sim, "_release") as release:
+            with self.assertRaises(AtlasError) as failure:
+                self.sim.down("band", commit=True, export_logs=destination)
+            self.assertEqual(failure.exception.details["status"], "stopped_rolled_back")
+            retire.assert_not_called()
+            output = self.sim.down("band", discard=True)
+            release.assert_called_once()
+        self.assertEqual(output["status"], "rolled_back")
+        self.assertEqual(output["receipt"], receipt)
+        self.assertEqual((destination / "uart0.log").read_bytes(), b"full log")
+        finish.assert_called_once()
+        self.assertEqual(self.sim.registry.read()["transactions"][self.transaction]["phase"], "released")
+        self.assertEqual(self.sim.registry.instance("band")["uuid"], self.instance["uuid"])
+
+    def test_prepared_transaction_can_settle_without_ever_starting_a_helper(self):
+        self.raw_log.unlink()
+        self.raw_log.parent.rmdir()
+        self.item["phase"] = "prepared"
+        self.sim.registry.save_session(self.item)
+        with patch("atlas_sim.env.Environment.call", side_effect=lambda *_a, **_k: self._write_rollback()) as finish, \
+             patch.object(self.sim, "_retire"), patch.object(self.sim, "_release") as release:
+            with self.assertRaises(AtlasError) as err:
+                self.sim.down("band", commit=True)
+            self.assertEqual(err.exception.code, "storage_rolled_back")
+            self.assertTrue(self.sim.registry.session("band")["never_started"])
+            release.assert_not_called()
+            self.assertEqual(self.sim.down("band", discard=True)["status"], "rolled_back")
+            release.assert_called_once()
+        finish.assert_called_once()
+        self.client.request.assert_not_called()
+
+    def test_durable_rollback_with_helper_gone_requires_verified_host_completion(self):
+        self._write_rollback()
+        directory = Path(self.item["session"])
+        with (directory / "instance-storage.json").open() as stream:
+            binding = json.load(stream)
+        self.item.update(helper_pid=9123, generation=5)
+        self.sim.registry.save_session(self.item)
+        digest = "c" * 64
+        self.client.descriptor["approvalDigest"] = digest
+        plan = {"approvalDigest": digest, "identity": {"instanceStorage": binding}}
+        write_json(directory / "backend-plan.json", plan)
+        minative, developer = MagicMock(), MagicMock()
+        minative._digest.return_value = digest
+        developer.read_completion.side_effect = [ValueError("wrong completion"), {"run": self.raw_log.parent.name}]
+        modules = {"minative": minative, "developer_storage": developer}
+        with patch("atlas_sim.session.process_identity", return_value=None), \
+             patch("atlas_sim.env.Environment.module", side_effect=modules.__getitem__), \
+             patch.object(self.sim, "_release") as release:
+            with self.assertRaises(AtlasError) as err:
+                self.sim.down("band", discard=True)
+            self.assertEqual(err.exception.code, "stop_unverified")
+            release.assert_not_called()
+            result = self.sim.down("band", discard=True, export_logs=self.root / "recovered")
+            release.assert_called_once()
+        self.assertEqual(developer.read_completion.call_args.args, (directory, plan, binding))
+        self.assertEqual(result["status"], "rolled_back")
+        self.assertEqual((self.root / "recovered" / "uart0.log").read_bytes(), b"full log")
+        self.client.request.assert_not_called()
+
+    def test_unrelated_archive_is_rejected_before_stop_intent(self):
+        destination = self.root / "unrelated"
+        destination.mkdir(mode=0o700)
+        private_file(destination, "uart0.log", b"belongs to another task")
+        with self.assertRaises(AtlasError):
+            self.sim.down("band", commit=True, export_logs=destination)
+        self.assertNotIn("stop_requested", self.sim.registry.session("band"))
+        self.client.request.assert_not_called()
+        self.assertEqual((destination / "uart0.log").read_bytes(), b"belongs to another task")
+
+    def test_unknown_outcome_or_foreign_rollback_keeps_session(self):
+        with patch("atlas_sim.env.Environment.call", side_effect=AtlasError("runtime_timeout", "lost receipt")), \
+             patch.object(self.sim, "_retire") as retire, patch.object(self.sim, "_release") as release:
+            with self.assertRaisesRegex(AtlasError, "lost receipt"):
+                self.sim.down("band", commit=True)
+            for untrusted in (None, {"instanceID": "foreign"}, {"revision": self.transaction}):
+                if untrusted:
+                    self._write_rollback(**untrusted)
+                with self.subTest(untrusted=untrusted), self.assertRaises(AtlasError) as err:
+                    self.sim.down("band", discard=True)
+                self.assertEqual(err.exception.code, "rollback_unverified")
+            retire.assert_not_called()
+            release.assert_not_called()
+        self.assertTrue(self.sim.registry.session("band")["commit_requested"])
+        self.assertTrue(self.raw_log.is_file())
+
+    def test_cross_field_identity_collisions_rejected_in_creation_and_attach(self):
+        with self.assertRaises(AtlasError):
+            self.sim.registry.create(self.item["id"], "profile")
+        for name, session_id in ((self.instance["uuid"], "other"), ("other", self.instance["uuid"]),
+                                 (self.item["id"], "other"), ("other", self.item["alias"])):
+            with self.subTest(name=name, session_id=session_id), self.assertRaises(AtlasError) as err:
+                self.sim.registry.attach({"alias": name, "id": session_id, "borrowed": True})
+            self.assertTrue(err.exception.details["candidates"])
+
+    def test_ambiguous_legacy_identity_refuses_down_reboot_and_snapshot_changes(self):
+        with self.sim.registry.edit() as data:
+            data["sessions"]["collider"] = {"alias": "collider", "id": "another-id",
+                                             "instance_id": self.item["id"], "session": "/nowhere"}
+        for action in (lambda: self.sim.down("band"), lambda: self.sim.reboot("band"),
+                       lambda: snapshots.snapshot(self.sim, "restore", "band", "baseline"),
+                       lambda: snapshots.snapshot(self.sim, "delete", "band", "baseline")):
+            with self.assertRaises(AtlasError) as err:
+                action()
+            self.assertEqual(err.exception.code, "ambiguous_identity")
+            self.assertEqual({row["alias"] for row in err.exception.details["candidates"]}, {"band", "collider"})
         self.client.request.assert_not_called()
 
     def test_registry_serializes_concurrent_writers(self):
@@ -180,3 +374,106 @@ class LifecycleTests(unittest.TestCase):
             created = list(pool.map(lambda i: self.sim.registry.create(f"band-{i}", "profile"), range(20)))
         self.assertEqual(len({row["uuid"] for row in created}), 20)
         self.assertEqual(len(self.sim.registry.read()["instances"]), 21)
+
+
+class PreparationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = fixture()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.sim = Simulator(environment(self.root))
+        self.instance = self.sim.registry.create("band", "profile")
+        patched_root = patch("atlas_sim.session.TMP_ROOT", self.root)
+        patched_root.start()
+        self.addCleanup(patched_root.stop)
+
+    def test_failure_without_a_session_removes_preparing_entry_and_allows_retry(self):
+        replies = [{"start_options": {"skipOOBE": True}},
+                   AtlasError("prepare_failed", "preparation failed before session creation")] * 2
+        with patch("atlas_sim.env.Environment.call", side_effect=replies) as runtime:
+            for _ in range(2):
+                with self.assertRaisesRegex(AtlasError, "before session creation"):
+                    self.sim.up("band")
+                self.assertEqual(self.sim.registry.read()["sessions"], {})
+                self.assertEqual(list(self.root.glob("atl-*")), [])
+        self.assertEqual([call.args[0] for call in runtime.call_args_list],
+                         ["instance-parameters", "prepare-bundled"] * 2)
+
+    def test_failure_before_runtime_dispatch_never_creates_preparing_record(self):
+        with patch("atlas_sim.env.Environment.call", side_effect=AtlasError("parameters_failed", "invalid boot options")):
+            with self.assertRaisesRegex(AtlasError, "invalid boot options"):
+                self.sim.up("band")
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+        self.assertEqual(list(self.root.glob("atl-*")), [])
+
+    def test_retry_clears_orphan_clean_preparation(self):
+        container, _, identity = reserve()
+        self.sim.registry.claim_session({"alias": "band", "instance_id": self.instance["uuid"], "phase": "preparing",
+                                         "borrowed": False, "container": str(container), "container_identity": identity,
+                                         "session": str(container / "session")})
+        with patch("atlas_sim.env.Environment.call", return_value={}):
+            with self.assertRaisesRegex(AtlasError, "persisted startup"):
+                self.sim.up("band")
+        self.assertFalse(container.exists())
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+
+    def _prepare(self, expected_skip, saved, expected_identity, *, actual=None, wrong_skip=False):
+        digest = "a" * 64
+
+        def runtime(action, *args, **kwargs):
+            if action == "instance-parameters":
+                return {"start_options": saved}
+            self.assertEqual(action, "prepare-bundled")
+            self.assertIn("--skip-oobe" if expected_skip else "--no-skip-oobe", args)
+            self.assertEqual(args[args.index("--virtual-serial") + 1], expected_identity["serial"])
+            self.assertEqual(args[args.index("--virtual-address") + 1], expected_identity["address"])
+            session = Path(args[args.index("--session-root") + 1]) / "session"
+            instance_id = args[args.index("--instance-id") + 1]
+            descriptor = make_session(session)
+            directory = session / "instance-data"
+            directory.mkdir(mode=0o700)
+            identity = directory / "virtual-peer-state.json"
+            write_json(identity, {"instanceID": instance_id, "identity": actual or expected_identity})
+            binding = {"available": True, "instanceID": instance_id, "transactionID": "r-" + instance_id.replace("-", ""),
+                       "profileID": "profile", "libraryRoot": str(self.sim.env.library), "sessionRoot": str(session),
+                       "virtualPeerEnabled": True, "virtualPeerStatePath": str(identity),
+                       "virtualPeerStateSHA256": hashlib.sha256(identity.read_bytes()).hexdigest()}
+            write_json(session / "instance-storage.json", binding)
+            descriptor.update(approvalDigest=digest, skipOOBE=not expected_skip if wrong_skip else expected_skip,
+                              instanceStorage=binding, profileID="profile")
+            write_json(session / "session.json", descriptor)
+            (session / "control.sock").touch()
+            return {**descriptor, "identityDigest": digest, "executionApproved": True}
+        return runtime
+
+    def test_persistent_boot_uses_saved_options_and_cli_overrides(self):
+        saved_identity = {"serial": "SAVED", "address": "02:11:22:33:44:55"}
+        saved = {"skipOOBE": False, "virtualIdentity": saved_identity}
+        override = {"serial": "OVERRIDE", "address": "02:FF:EE:DD:CC:BB"}
+        for i, (expected, skip, extra) in enumerate(((saved_identity, False, {}), (override, True, {
+                "skip_oobe": True, "virtual_serial": override["serial"], "virtual_address": override["address"]}))):
+            alias = f"boot-{i}"
+            self.sim.registry.create(alias, "profile")
+            with self.subTest(alias=alias), patch("atlas_sim.env.Environment.call",
+                    side_effect=self._prepare(skip, saved, expected)), \
+                 patch("atlas_sim.session.subprocess.Popen", return_value=MagicMock(pid=41200)), \
+                 patch("atlas_sim.session.reap_in_background"), patch("atlas_sim.session.process_identity", return_value=None), \
+                 patch("atlas_sim.session._start", return_value={"generation": 7}), \
+                 patch("atlas_sim.vision.wait_stable_frame", return_value=5):
+                self.assertEqual(self.sim.up(alias, **extra)["first_frame_sequence"], 5)
+
+    def test_wrong_boot_descriptor_or_identity_blocks_launch(self):
+        identity = {"serial": "EXPECTED", "address": "02:11:22:33:44:55"}
+        saved = {"skipOOBE": False, "virtualIdentity": identity}
+        for i, (details, code) in enumerate((({"wrong_skip": True}, "prepare_unverified"),
+                                            ({"actual": {**identity, "serial": "WRONG"}}, "boot_identity_unverified"))):
+            alias = f"bad-boot-{i}"
+            self.sim.registry.create(alias, "profile")
+            with self.subTest(alias=alias), patch("atlas_sim.env.Environment.call",
+                    side_effect=self._prepare(False, saved, identity, **details)), \
+                 patch("atlas_sim.session.subprocess.Popen") as popen:
+                with self.assertRaises(AtlasError) as failure:
+                    self.sim.up(alias)
+                self.assertEqual(failure.exception.code, code)
+                self.assertIsNotNone(self.sim.registry.session(alias)["transaction_id"])
+                popen.assert_not_called()

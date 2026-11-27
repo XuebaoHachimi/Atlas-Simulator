@@ -31,9 +31,11 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 使用 `firmware list` 获取已导入的精确 profile，`firmware inspect FILE` 检查固件，`firmware import FILE [--model MODEL]` 导入。实例创建生成固定 UUID。会话可按别名、会话 UUID 或实例 UUID 选择。仅登记一个会话时可省略 `--session`。
 
 - `up NAME --profile PROFILE` 创建临时实例。持久实例在 `up NAME` 时绑定当次 UUID、存储事务和 Engine/Library 路径。
+- 持久实例启动时读取 `boot.skipOOBE` 与 `boot.virtualIdentity`。本次启动可用 `--skip-oobe` / `--no-skip-oobe` 及成对的 `--virtual-serial` / `--virtual-address` 覆盖，覆盖值会随本次冷重启继承。
 - `up` 等待 Runtime 控制端点和首个有效帧。 `--gdb-wait` 暂停 CPU，只等控制端点。用 `wait-frame` 验证非黑画面，用业务回执验证设备行为。
-- `down --commit` 等进程组确认回收，检查原事务的 `transactionID` 和 `committed: true`，再归档日志、退出 helper、释放容器。提交或归档失败会保留会话与事务 ID。修正问题后重复 `down --commit`，已确认的步骤会复用。
-- 持久实例执行 `down` 会保留原事务并返回 `stopped_uncommitted`。用 `down --commit` 接续。 `reboot` 提交并冷启动同一实例 UUID。
+- `down --commit` 等进程组确认回收，检查原事务的 `transactionID` 和 `committed: true`，再归档日志、退出 helper、释放容器。提交和归档意图在发送 `stop` 前落盘。中断后可直接用 `down NAME` 接续，容器释放前会重新验证所有登记的最终归档。
+- Runtime 已写入可核验的回滚回执时，使用 `down NAME --discard` 归档并释放。结果未知时保留会话与事务 ID。没有会话和事务的失败准备记录自动回收。
+- 首次停机时，持久实例执行 `down` 会保留原事务并返回 `stopped_uncommitted`。用 `down --commit` 接续。 `reboot` 提交并冷启动同一实例 UUID。
 - `ps --discover` 列出公开的本机会话。用 `attach /absolute/SESSION --alias gui` 或可发现的 UUID 登记 GUI 会话，`detach gui` 解除登记。
 
 ## 命令速查
@@ -43,16 +45,16 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 | 任务 | 命令与回执 |
 | --- | --- |
 | 截图 | `screenshot --mask -o frame.png` 用 Runtime 稳定帧读取器。PNG 遮罩外围为透明。 |
-| 等画面 | `wait-frame --timeout 20` 等非黑首帧。 `--changed` 等可见像素变化，`--baseline screenshot.json` 可与上一次截图的 JSON 比较。 |
+| 等画面 | `wait-frame --timeout 20` 等非黑首帧。 `--changed` 等可见像素变化，`--baseline screenshot.json` 可与同一会话、同一代际的截图 JSON 比较。 |
 | 定时录制 | `record --seconds 5 --fps 10 --mask -o clip.mp4`。遮罩外围为黑色。 `.gif` 和省略扩展名使用内置 GIF 编码。 |
 | 后台录制 | `record start -o clip.mp4 --keyframes-dir frames` 返回 `record_id`。 `record stop RECORD_ID` 等到封装完成。结束录制后再停机。 |
-| 手势 | `tap 50 50 --pct`、`swipe 20 400 20 80`、`drag 20 350 50 80 --hold-ms 250`、`long-press 50 50 --pct --ms 1800`。分段滑动每批结束会抬起。 |
+| 手势 | `tap 50 50 --pct`、`swipe 20 400 20 80`、`drag 20 350 50 80 --hold-ms 250`、`long-press 50 50 --pct --ms 1800`。超长拖动保持同一接触，最终只释放一次。 |
 | 按键 | `button lower --clicks 2`、`button crown`，支持情况由 Runtime 硬件能力决定。 |
-| 日志 | `logs --name uart2.log`、`logs -f`、`logs export OUTPUT_DIR`、`wait-log --name uart2.log --regex 'ready\|boot'`。归档清单区分缺失与零字节。旧 GUI 的 bridge 流标为 `bridge_limited`，可能受历史窗口限制。 |
+| 日志 | `logs --name uart2.log`、`logs -f`、`logs export OUTPUT_DIR`、`wait-log --name uart2.log --regex 'ready\|boot'`。归档原子发布到新目录，接续已有归档须匹配会话、代际和文件摘要。清单区分缺失与零字节。旧 GUI 的 bridge 流标为 `bridge_limited`，可能受历史窗口限制。 |
 | 表盘和快应用 | `pkg inspect FILE [--profile PROFILE]`、`pkg install FACE.bin --select`、`pkg list --kind watchface`、`pkg select FACE_ID`、`pkg uninstall PACKAGE [--fingerprint HEX]`。快应用支持原生安装和卸载。 |
 | 参数 | `param list --instance band`、`param set --instance band boot.skipOOBE true`、`param set --live heartRate 90`、`adc get` 或 `adc set '[...]'`。参数值为 JSON。 |
-| 快照 | `snapshot save band baseline [--force]`、`snapshot list band`、`snapshot restore band baseline`、`snapshot delete band baseline`。保存、恢复、删除前先完成停机与事务提交。 |
-| 调试 | `up band --gdb [--gdb-port PORT] [--gdb-wait]`、`gdb band`、`crash-report REPORT_DIR [--elf FILE]`。GDB 地址固定为回环。崩溃清单报告寄存器、串口线索及缺失项。 |
+| 快照 | `snapshot save band baseline [--force]`、`snapshot list band`、`snapshot restore band baseline`、`snapshot delete band baseline`。保存、恢复、删除前先完成停机与事务提交。保存与恢复支持 `--timeout SECONDS`。 |
+| 调试 | `up band --gdb [--gdb-port PORT] [--gdb-wait]`、`gdb band`、`crash-report REPORT_DIR [--elf FILE]`。GDB 地址固定为回环。崩溃清单区分故障与退出时的寄存器、SCB、串口线索和缺失项，并检查退出后的有效末帧。 |
 
 `frame_sha256` 是完整 RGB 像素哈希，`visible_pixel_sha256` 是物理裁切内的像素哈希。画面等待以会话 ID、启动代际和可见哈希作为比较元组，`non_black_ratio` 仅统计可见像素。
 
@@ -61,8 +63,8 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 `--json` 可以放在命令前后。普通命令输出一个 JSON 对象，`logs -f --json` 输出逐行 JSON，`mcp` 输出 JSON-RPC。退出码为 `0` 成功或命令声明的已受理状态、`1` 运行/验收失败、`2` 参数错误、`3` 超时、`4` 设备操作结果未知、`130` 用户中断。
 
 - `accepted` 表示后台录制已启动。文件证据以 `record stop` 返回的 `completed` 为准。
-- `pkg install` 的完成证据为原生安装器回执 `guestInstallerAccepted: true`。 `--select` 还要求 `guestSelectionVerified: true` 及目标条目 `current: true`。
-- 如果固件画面要求确认配对，认证会等待设备确认。完成的配对也需要传输就绪回执。
+- `pkg install` 的完成证据为原生安装器回执 `guestInstallerAccepted: true`。 `--select` 先核对源包 ID 和 SHA-256，再激活回执给出的设备 ID，并核对该条目的 `current: true`。
+- 如果固件画面要求确认配对，认证会等待设备确认。冷启动时会等到 `connectAvailable: true` 后再发连接请求。完成的配对也需要传输就绪回执。
 - 遇到 `unknown_outcome` 时检查返回的 `operationID`（如有）及设备状态。SDK 不会重发设备写请求。暂存路径和 SHA-256 随未知安装结果返回。
 - `stopped_uncommitted` 表明进程组已经回收，工作存储仍待提交或诊断。查看 `transactionID` 和 `receipt`。
 
@@ -79,18 +81,18 @@ print(vision.capture(sim.env, sim.client("band"), "/tmp/band.png", mask=True))
 PY
 ```
 
-MCP 客户端将 `command` 指向 `bin/atlas-sim` 的绝对路径，`args` 配置为 `["mcp"]`。 `tools/list` 提供参数 schema。 `screenshot` 返回 PNG image content 和文件元数据。错误的结构化文本与 CLI JSON 共用 SDK 状态。
+MCP 客户端将 `command` 指向 `bin/atlas-sim` 的绝对路径，`args` 配置为 `["mcp"]`。 `tools/list` 提供参数 schema。 `screenshot` 返回 PNG image content 和文件元数据。`logs` 返回日志文件位置、字节数、SHA-256 和最多 4096 字节的预览。错误的结构化文本与 CLI JSON 共用 SDK 状态。
 
 ## 五机型矩阵
 
 以 [recipes/atlas-hub-matrix.example.json](recipes/atlas-hub-matrix.example.json) 为模板。将每款表盘 BIN 放在配方指定的相对位置，填入已导入且与目标机型匹配的固件 profile。
 
 ```sh
-"$SIM" matrix ./tools/atlas-sim/recipes/atlas-hub-matrix.example.json \
+"$SIM" matrix run ./tools/atlas-sim/recipes/atlas-hub-matrix.example.json \
   --jobs 3 --output /tmp/atlas-hub-acceptance --json
 ```
 
-矩阵先校验共享 Engine/Library、五个 profile 和包路径。每台设备拥有独立 UUID 和短会话目录，分别检查控制、首帧、业务回执和存储提交。报告为 `summary.json`、`report.md` 和每台设备的 `device.json`。必需步骤失败时整体退出非零，其余设备继续。矩阵验证的是模拟器行为。
+矩阵先校验共享 Engine/Library、五个 profile 和包路径，并在并发启动前准备共享目录和可克隆的擦除模板。旧的 `matrix <recipe>` 调用方式兼容。每台设备拥有独立 UUID 和短会话目录，分别检查控制、首帧、业务回执和存储提交。报告为 `summary.json`、`report.md` 和每台设备的 `device.json`。必需步骤失败时整体退出非零，其余设备继续。矩阵验证的是模拟器行为。
 
 ## 离线单测
 

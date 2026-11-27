@@ -126,13 +126,15 @@ def wait_frame(env, client, *, changed=False, baseline=None, timeout=30, output=
     deadline = Deadline(timeout)
     if baseline is not None and (not isinstance(baseline, dict)
             or not is_uuid(baseline.get("session_id")) or type(baseline.get("generation")) is not int
-            or not isinstance(baseline.get("visible_pixel_sha256", baseline.get("frame_sha256")), str)):
+            or not isinstance(baseline.get("visible_pixel_sha256"), str)):
         raise AtlasError("invalid_baseline", "Baseline must be a screenshot or wait-frame result", exit_code=2)
     changed = changed or baseline is not None
-    before = None if baseline is None else (baseline["session_id"], baseline["generation"],
-                                           baseline.get("visible_pixel_sha256", baseline.get("frame_sha256")))
+    binding = None if baseline is None else (baseline["session_id"], baseline["generation"])
+    before = None if baseline is None else baseline["visible_pixel_sha256"]
     while True:
         sid, generation, running = identity(client, deadline.check())
+        if binding is not None and binding != (sid, generation):
+            raise AtlasError("stale_baseline", "Frame baseline belongs to a different session or generation")
         if not running:
             raise AtlasError("session_stopped", "Session stopped before the requested frame")
         try:
@@ -142,10 +144,10 @@ def wait_frame(env, client, *, changed=False, baseline=None, timeout=30, output=
                 raise
         else:
             result = metrics(frame)
-            after = (sid, generation, result["visible_pixel_sha256"])
+            after = result["visible_pixel_sha256"]
             if identity(client, deadline.check()) == (sid, generation, True):
                 if changed and before is None:
-                    before = after
+                    binding, before = (sid, generation), after
                 elif (changed and after != before) or (not changed and result["non_black_ratio"] > 0):
                     result.update(status="changed" if changed else "non_black", session_id=sid, generation=generation)
                     if output:
@@ -333,8 +335,9 @@ def record_start(simulator, target, output, *, fps=10, mask=False, keyframes_dir
         spec = {"item": current, "binding": [sid, generation], "output": str(output),
                 "fps": fps, "mask": mask, "keyframes_dir": str(path(keyframes_dir)) if keyframes_dir else None,
                 "environment": env.pins()}
-        child_env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
-                     "ATLAS_SIM_HOME": str(simulator.env.home)}
+        child_env = {**os.environ, "ATLAS_SIM_HOME": str(simulator.env.home)}
+        launcher = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                    "runpy.run_module('atlas_sim.vision', run_name='__main__')")
         with simulator.registry.edit() as data:
             for entry in data["records"].values():
                 receipt = Path(entry["job"], "result.json")
@@ -348,7 +351,8 @@ def record_start(simulator, target, output, *, fps=10, mask=False, keyframes_dir
             job.mkdir(mode=0o700)
             write_json(job / "spec.json", spec)
             with (job / "worker.log").open("xb") as log:
-                child = subprocess.Popen([sys.executable, "-B", "-m", "atlas_sim.vision", str(job)],
+                child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", launcher,
+                                          str(Path(__file__).resolve().parents[1]), str(job)],
                                          stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                          env=child_env, start_new_session=True)
             reap_in_background(child)

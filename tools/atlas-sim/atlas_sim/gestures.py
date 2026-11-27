@@ -22,8 +22,8 @@ def event(xy, when, down):
     return {"x": xy[0], "y": xy[1], "timestampMs": when, "down": down}
 
 
-def _single(client, xy, down):
-    result = client.request("input", {"x": xy[0], "y": xy[1], "down": down})
+def _single(client, xy, down, timeout=None):
+    result = client.request("input", {"x": xy[0], "y": xy[1], "down": down}, timeout=timeout)
     if result.get("accepted") is not True:
         raise AtlasError("input_unconfirmed", "Runtime did not accept the contact event", receipt=result)
     return result
@@ -86,26 +86,43 @@ def swipe(client, x1, y1, x2, y2, *, ms=350, pct=False, hold_ms=0, timeout=None)
     start, end = point(client, x1, y1, pct), point(client, x2, y2, pct)
     deadline = Deadline(timeout) if timeout is not None else None
     generation = _generation(client, deadline.check() if deadline else None)
-    receipts = []
-    elapsed = 0
-    while elapsed < ms:
-        delay = hold_ms if not elapsed else 0
-        part = min(1500 - delay, ms - elapsed)
-        count = min(30, max(1, math.ceil(part / 40)))
-        events = []
-        for i in range(count + 1):
-            t = (elapsed + part * i / count) / ms
-            xy = tuple(round(a + (b - a) * t) for a, b in zip(start, end))
-            when = 0 if i == 0 else delay + round(part * i / count)
-            events.append(event(xy, when, True))
-        events.append(event(xy, delay + part, False))
-        try:
-            receipts.append(_batch(client, generation, events, deadline.check() if deadline else None))
-        except AtlasError as error:
-            error.details["completed_batches"] = receipts
-            raise
-        elapsed += part
-    return {"completed": True, "releaseAccepted": True, "batches": receipts}
+    def coordinate(fraction):
+        return tuple(round(a + (b - a) * fraction) for a, b in zip(start, end))
+
+    count = max(1, math.ceil(ms / 40))
+    if hold_ms + ms <= 1500:
+        count = min(30, count)
+        events = [event(start, 0, True)]
+        events.extend(event(coordinate(i / count), hold_ms + round(ms * i / count), True)
+                      for i in range(1, count + 1))
+        events.append(event(end, hold_ms + ms, False))
+        receipt = _batch(client, generation, events, deadline.check() if deadline else None)
+        return {"completed": True, "releaseAccepted": True, "batches": [receipt]}
+    # Consecutive down=True samples are moves of the same held contact in
+    # Runtime. Ending an intermediate batch would synthesize a new touch.
+    started = time.monotonic()
+    current = start
+    try:
+        _single(client, current, True, deadline.check() if deadline else None)
+        for i in range(1, count + 1):
+            due = started + (hold_ms + ms * i / count) / 1000
+            delay = max(0, due - time.monotonic())
+            if deadline:
+                deadline.pause(delay)
+            else:
+                time.sleep(delay)
+            timeout = deadline.check() if deadline else None
+            if _generation(client, timeout) != generation:
+                raise AtlasError("stale_generation", "Original gesture session changed during drag")
+            current = coordinate(i / count)
+            _single(client, current, True, deadline.check() if deadline else None)
+    finally:
+        if _generation(client) == generation:
+            release = _single(client, current, False)
+        else:
+            raise AtlasError("stale_generation", "Original gesture session changed before release")
+    return {"completed": True, "releaseAccepted": True, "generation": generation,
+            "moves": count, "release": release}
 
 
 def drag(client, x1, y1, x2, y2, *, ms=550, pct=False, hold_ms=250):

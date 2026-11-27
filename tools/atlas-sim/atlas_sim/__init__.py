@@ -79,9 +79,9 @@ def open_regular(name, dir_fd=None, *, owned=True, private=False):
     return fd
 
 
-def local_json(directory, name, limit=65536):
+def local_json(directory, name, limit=65536, *, private=False):
     with private_dir(directory) as fd:
-        with os.fdopen(open_regular(name, fd), "rb") as stream:
+        with os.fdopen(open_regular(name, fd, private=private), "rb") as stream:
             data = stream.read(limit + 1)
     if len(data) > limit:
         raise AtlasError("file_limit", f"JSON exceeds {limit} bytes: {name}")

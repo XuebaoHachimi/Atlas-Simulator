@@ -52,11 +52,8 @@ def _host_generation(client, deadline):
 def _ready(client, deadline):
     host_generation = _host_generation(client, deadline)
     state = _peer(client, "guest-status", deadline)
-    bound = _binding(state)
     peer_profile = state.get("profileID")
-    if (state.get("authenticated") is not True
-            and state.get("authPhase") in (None, "idle", "disconnected", "failed", "error")):
-        state = _peer(client, "guest-connect", deadline, bound)
+    connect_sent = False
     while True:
         # Connecting may advance the guest link generation without restarting
         # the host. Bind future writes to the authenticated generation.
@@ -67,7 +64,16 @@ def _ready(client, deadline):
             if _host_generation(client, deadline) != host_generation:
                 raise AtlasError("stale_generation", "Host session restarted during guest authentication")
             return bound
-        if state.get("authPhase") in ("failed", "error"):
+        phase = state.get("authPhase")
+        if (not connect_sent and state.get("authenticated") is not True
+                and state.get("connectAvailable") is True
+                and phase in (None, "idle", "disconnected", "failed", "error")):
+            if _host_generation(client, deadline) != host_generation:
+                raise AtlasError("stale_generation", "Host session restarted before guest connection")
+            connect_sent = True
+            state = _peer(client, "guest-connect", deadline, bound)
+            continue
+        if phase in ("failed", "error") and (connect_sent or state.get("connectAvailable") is not False):
             details = state.get("failure")
             reason = details.get("failureCode") if isinstance(details, dict) else None
             raise AtlasError("guest_auth_failed",
@@ -170,7 +176,8 @@ def _select(client, identifier, deadline, bound):
     receipt = result["receipt"]
     target = receipt.get("targetInventory")
     return _require(result, receipt.get("guestSelectionVerified") is True and isinstance(target, dict)
-                    and target.get("id") == identifier and target.get("current") is True,
+                    and target.get("id") == identifier and target.get("current") is True
+                    and receipt.get("currentID", identifier) == identifier,
                     "Guest did not confirm the target watchface as current")
 
 
@@ -188,7 +195,7 @@ def install(env, client, source, *, select=False, identifier=None, timeout=90):
                 raise AtlasError("invalid_face_id", "--select requires a package with a valid watchface ID", exit_code=2)
             if identifier is not None and identifier != target:
                 raise AtlasError("package_identity", "Requested watchface ID differs from staged package")
-            identifier = target
+            source_id = target
         try:
             result = _operate(client, "guest-install", "install", deadline, bound,
                               fileName=staged.name, sha256=digest)
@@ -197,12 +204,18 @@ def install(env, client, source, *, select=False, identifier=None, timeout=90):
                 retained = True
                 error.details.update(incoming=str(staged), sha256=digest)
             raise
-        _require(result, result["receipt"].get("guestInstallerAccepted") is True,
+        receipt = result["receipt"]
+        _require(result, receipt.get("guestInstallerAccepted") is True,
                  "Guest installer acceptance is unverified")
         result.update(sha256=digest, selected=False)
         if select:
+            device_id = receipt.get("packageID")
+            _require(result, receipt.get("sourcePackageID") == source_id
+                     and receipt.get("sourcePackageSHA256") == digest
+                     and isinstance(device_id, str) and FACE_ID.fullmatch(device_id) is not None,
+                     "Guest installation receipt does not bind staged bytes to a device watchface ID")
             try:
-                result["selection"] = _select(client, identifier, deadline, bound)
+                result["selection"] = _select(client, device_id, deadline, bound)
             except AtlasError as error:
                 error.details.update(installed=True, installation=result)
                 raise

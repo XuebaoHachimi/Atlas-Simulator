@@ -84,6 +84,7 @@ class BridgeContracts(RuntimeFixture):
         session = MinativeSessionBridge(root)
         self.assertIsNone(session.status()["runRoot"])
         run = root / "m-123456789abc"
+        session.run_root = run
         foreign = self.base / "foreign"
         foreign.mkdir(mode=0o700)
         run.symlink_to(foreign, target_is_directory=True)
@@ -96,6 +97,24 @@ class BridgeContracts(RuntimeFixture):
         self.assertEqual(session.status()["runRoot"], str(run))
         session.run_root = foreign
         self.assertIsNone(session.status()["runRoot"])
+
+    def test_status_ignores_historical_runs_without_a_generation_binding(self):
+        root = self.base / "session"
+        create_minative_session(root, self.plan(self.base / "project"))
+        session = MinativeSessionBridge(root)
+        current, historical = (root / "m-123456789abc", root / "m-987654321abc")
+        current.mkdir(mode=0o700)
+        self.assertIsNone(session.status()["runRoot"])
+        historical.mkdir(mode=0o700)
+        os.utime(current, (1_000, 1_000))
+        os.utime(historical, (2_000, 2_000))
+        self.assertIsNone(session.status()["runRoot"])
+
+        session.run_root = current
+        self.assertEqual(session.status()["runRoot"], str(current))
+        current.rmdir()
+        self.assertIsNone(session.status()["runRoot"])
+        self.assertIsNone(MinativeSessionBridge(root).status()["runRoot"])
 
 
 class ShortContainerContracts(RuntimeFixture):

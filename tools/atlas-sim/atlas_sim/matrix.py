@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 
-from . import AtlasError, Deadline, atomic_output, open_regular, path, write_json
+from . import AtlasError, Deadline, atomic_output, open_regular, path, private_dir, write_json
 from . import gestures, logs, packages, vision
 
 GEOMETRY = {"p67": (336, 480), "n67": (336, 480), "n66": (192, 490), "o66": (212, 520), "q66": (212, 520)}
@@ -53,6 +53,38 @@ def _check_step(step, base):
     return step
 
 
+def _warm_storage(simulator, profiles):
+    """Prepare the Runtime's shared directory and one erased template per size."""
+    env = simulator.env
+    with simulator.registry.lock("matrix-library:" + str(env.library)):
+        for directory in (env.library, env.library / "instances", env.library / ".storage",
+                          env.library / ".storage/erased"):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            with private_dir(directory):
+                pass
+        storage = env.module("instance_storage")
+        if not storage.clonefile_supported(env.library):
+            return
+        engine = env.module("bundled_runtime")._manifest(env.engine)
+        manifest = engine["manifest"]
+        core_hash = engine["files"][manifest["entrypoints"]["qemu"]]["sha256"]
+        capabilities = storage.checked_capabilities(manifest, core_hash)
+        if "nandPersistence" not in capabilities:
+            raise AtlasError("matrix_storage", "Runtime lacks persistent NAND support")
+        minative = env.module("minative")
+        sizes = set()
+        for resolved in profiles:
+            profile, assets = resolved["recipe"], resolved["assets"]
+            board = minative._json(path(assets["board"]["path"])) if "board" in assets else None
+            plan = {"profileID": resolved["profileID"], "identity": {
+                "profile": profile, "ap": assets["ap"], "qemu": {"sha256": core_hash},
+                "runtimeCapabilities": capabilities, "board": board}}
+            firmware = storage._firmware(plan, capabilities["nandPersistence"])
+            sizes.update(image[1] for image in firmware.images)
+        for size in sorted(sizes):
+            storage.erased_template(env.library, size)
+
+
 def preflight(simulator, recipe):
     recipe = path(recipe)
     config = json.loads(recipe.read_text())
@@ -61,8 +93,11 @@ def preflight(simulator, recipe):
         raise AtlasError("invalid_recipe", "Expected a version 1 recipe with exactly five devices", exit_code=2)
     env = simulator.env
     doctor = env.doctor()
-    if not doctor["ok"]:
-        raise AtlasError("matrix_environment", "Engine, library, Runtime or Python is unavailable", doctor=doctor)
+    if any(not available for name, available in doctor["checks"].items() if name != "library"):
+        raise AtlasError("matrix_environment", "Engine, Runtime or Python is unavailable", doctor=doctor)
+    env.library.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with private_dir(env.library):
+        pass
     library = simulator.firmware()
     runtime = library.get("runtime", {})
     if runtime.get("ready") is not True:
@@ -70,7 +105,7 @@ def preflight(simulator, recipe):
     module = env.module("firmware_catalog")
     catalog = module.FirmwareCatalog(env.engine.parent / "Firmware", env.library,
                                      distribution="public" if runtime.get("profile") == "public" else "local")
-    models, profiles, errors = [], [], []
+    models, profiles, errors, resolved_profiles = [], [], [], []
     for row in config["devices"]:
         try:
             if not isinstance(row, dict):
@@ -99,12 +134,14 @@ def preflight(simulator, recipe):
                     packages.inspect(env, step["file"], profile)
             for key, default in (("timeout", 240), ("boot_timeout", 100), ("cleanup_timeout", 60)):
                 Deadline(row.get(key, config.get(key, default)))
+            resolved_profiles.append(resolved)
         except (AtlasError, OSError, ValueError, KeyError, TypeError) as error:
             errors.append({"model": row.get("model") if isinstance(row, dict) else None,
                            "profile": row.get("profile") if isinstance(row, dict) else None,
                            "code": getattr(error, "code", "preflight_failed"), "message": str(error)})
     if errors:
         raise AtlasError("matrix_preflight", "Matrix preflight failed; no instances were launched", failures=errors)
+    _warm_storage(simulator, resolved_profiles)
     return config
 
 

@@ -8,12 +8,13 @@ import struct
 import threading
 import time
 import unittest
-from unittest.mock import patch
+import uuid
+from unittest.mock import MagicMock, patch
 import zlib
 
 from support import environment, fixture, make_session, private_file
-from atlas_sim import AtlasError
-from atlas_sim import debug, logs, vision
+from atlas_sim import AtlasError, write_json
+from atlas_sim import debug, logs, mcp_server, vision
 from atlas_sim.client import Client
 from atlas_sim.session import Simulator
 
@@ -79,22 +80,99 @@ class EvidenceTests(unittest.TestCase):
                 worker.join()
             node.write_bytes(b"obsolete prefix")
 
-    def test_legacy_broker_path_and_bridge_limit(self):
-        from atlas_sim import write_json
-
+    def test_legacy_broker_associates_distinct_uuid_and_falls_back_when_unverified(self):
         broker = self.session / "native-broker"
         broker.mkdir(mode=0o700)
-        write_json(broker / "config.json", {"id": self.client.id, "run": self.run.name})
+        digest = "a" * 64
+        write_json(self.session / "session.json", {**self.client.descriptor, "approvalDigest": digest})
+        self.client = Client(self.session)
+        broker_id = str(uuid.uuid4())
+        self.assertNotEqual(broker_id, self.client.id)
+        config = {"version": 1, "id": broker_id, "run": self.run.name, "approvalDigest": digest}
+        state = {"version": 1, "id": broker_id, "run": self.run.name, "state": "running"}
+        write_json(broker / "config.json", config)
+        write_json(broker / "state.json", state)
         private_file(self.run, "uart0.log", b"legacy")
         self.assertEqual(logs.read(self.client, {})["source"], "broker_config")
-        (broker / "config.json").unlink()
         data = b"head"
         old = {"version": 2, "streamID": "1:2", "nextOffset": len(data), "skippedBytes": 0,
                "missing": False, "hasMore": False, "reset": True, "dataBase64": base64.b64encode(data).decode()}
-        with patch.object(self.client, "request", return_value=old):
-            result = logs.read(self.client, {})
-        self.assertEqual(result["text"], "head")
-        self.assertFalse(result["complete"])
+        for mismatch in ("digest", "id", "run", "state-missing"):
+            write_json(broker / "config.json", {**config, **({"approvalDigest": "b" * 64} if mismatch == "digest" else {})})
+            write_json(broker / "state.json", {**state,
+                **({"id": self.client.id} if mismatch == "id" else {}),
+                **({"run": "m-111111111111"} if mismatch == "run" else {})})
+            if mismatch == "state-missing":
+                (broker / "state.json").unlink()
+            with self.subTest(mismatch=mismatch), patch.object(self.client, "request", return_value=old):
+                result = logs.read(self.client, {})
+                self.assertEqual(result["source"], "bridge_limited")
+                self.assertEqual(result["text"], "head")
+                self.assertFalse(result["complete"])
+
+    def test_archive_atomic_publish_rejects_unrelated_directory_and_generation(self):
+        private_file(self.run, "uart0.log", b"archive source")
+        destination = self.base / "unrelated"
+        destination.mkdir(mode=0o700)
+        private_file(destination, "uart0.log", b"unrelated data")
+        with self.assertRaisesRegex(AtlasError, "Cannot verify log archive"):
+            logs.export(self.client, self.state, destination)
+        self.assertEqual((destination / "uart0.log").read_bytes(), b"unrelated data")
+        self.assertEqual(set(p.name for p in destination.iterdir()), {"uart0.log"})
+        target = self.base / "complete"
+        report = logs.export(self.client, self.state, target)
+        self.assertEqual(logs.export(self.client, self.state, target), report)
+        with self.assertRaisesRegex(AtlasError, "session and generation"):
+            logs.export(self.client, {**self.state, "generation": 13}, target)
+        with self.assertRaisesRegex(AtlasError, "session and generation"):
+            logs.export(self.client, {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}, target)
+        other = Client(self.session)
+        other.id = str(uuid.uuid4())
+        with self.assertRaisesRegex(AtlasError, "session and generation"):
+            logs.export(other, self.state, target)
+
+    def test_archive_copy_failure_never_publishes_partial_directory(self):
+        private_file(self.run, "uart0.log", b"first log")
+        (self.run / "uart1.log").symlink_to("uart0.log")
+        target = self.base / "partial"
+        with self.assertRaises((AtlasError, OSError)):
+            logs.export(self.client, self.state, target)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(self.base.glob(".atlas-logs-*")), [])
+
+    def test_wait_log_empty_pattern_needs_an_existing_file(self):
+        with self.assertRaises(AtlasError) as failure:
+            logs.wait_log(self.client, self.state, "^$", timeout=.12)
+        self.assertEqual(failure.exception.code, "timeout")
+        worker = threading.Timer(.03, private_file, args=(self.run, "uart0.log", b""))
+        worker.start()
+        try:
+            result = logs.wait_log(self.client, self.state, "^$", timeout=1)
+        finally:
+            worker.join()
+        self.assertEqual(result["match"], "")
+        self.assertIs(result["missing"], False)
+
+    def test_mcp_log_preview_bounds_json_and_returns_complete_file(self):
+        data = b"preview " * 80000
+        private_file(self.run, "uart0.log", data)
+        sim = MagicMock()
+        sim.env = environment(self.base)
+        sim.client.return_value = self.client
+        sim.registry.session.return_value = {"borrowed": True}
+        sim.status.return_value = self.state
+        reply = mcp_server.call_tool(sim, {"name": "logs", "arguments": {"name": "uart0.log"}})
+        text = reply["content"][0]["text"]
+        result = json.loads(text)
+        self.assertLess(len(text), 5000)
+        self.assertTrue(result["preview_truncated"])
+        self.assertEqual(result["preview"], data[:4096].decode())
+        self.assertEqual(result["bytes"], len(data))
+        self.assertEqual(result["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(Path(result["path"]).read_bytes(), data)
+        empty = logs.preview(self.client, self.state, sim.env.home, "uart1.log")
+        self.assertTrue(empty["missing"])
+        self.assertIsNone(empty["path"])
 
     def test_png_capture_uses_runtime_stable_reader_and_physical_mask(self):
         width, height = self.client.geometry
@@ -128,6 +206,18 @@ class EvidenceTests(unittest.TestCase):
              patch("atlas_sim.vision.stable_frame", side_effect=frames):
             result = vision.wait_frame(environment(self.base), self.client, changed=True, timeout=1)
         self.assertEqual(result["sequence"], 6)
+
+    def test_wait_frame_rejects_same_pixels_from_a_different_session_or_generation(self):
+        width, height = self.client.geometry
+        frame = (2, width, height, b"\x22\x33\x44" * (width * height))
+        base = {"session_id": self.client.id, "generation": self.state["generation"], **vision.metrics(frame)}
+        for other in ({"session_id": str(uuid.uuid4())}, {"generation": self.state["generation"] - 1}):
+            with self.subTest(other=other), patch.object(self.client, "request", return_value=self.state), \
+                 patch("atlas_sim.vision.stable_frame", return_value=frame) as read_frame:
+                with self.assertRaises(AtlasError) as err:
+                    vision.wait_frame(environment(self.base), self.client, baseline={**base, **other})
+                self.assertEqual(err.exception.code, "stale_baseline")
+                read_frame.assert_not_called()
 
     def test_record_gif_and_black_mask(self):
         env = environment(self.base)
@@ -202,6 +292,36 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(report["registers"]["BFAR"]["valid"])
         self.assertEqual(report["lua"][0]["line"], 2)
         self.assertTrue(report["logs"]["files"]["qemu.log"]["missing"])
+
+    def test_fault_registers_take_precedence_and_exited_run_frame_is_validated(self):
+        width, height = self.client.geometry
+        header = struct.pack("<8s6I", b"Q66FRAME", 1, 16, width, height, width * 2, 1)
+        pixels = b"\x00\xf8" * (width * height)
+        private_file(self.run, "lcd-frame.raw", header + pixels + bytes(2 * 1024 * 1024 - len(pixels)))
+        private_file(self.run, "fault-registers.txt", b"R14=08007777 R15=08009999")
+        private_file(self.run, "fault-scb.txt", b"CFSR=0x00008200 BFAR=0x20001234")
+        private_file(self.run, "registers.txt", b"R14=08001111 R15=08002222")
+        private_file(self.run, "scb.txt", b"CFSR=0x00000000 BFAR=0x20005555")
+        elf = self.base / "probe.elf"
+        elf.write_bytes(b"\x7fELFdata")
+        out = self.base / "fault-report"
+        stopped = {**self.state, "hostProcessRunning": False, "cleanup": "reaped"}
+        with patch("atlas_sim.env.Environment.tool", return_value="/local/addr2line"), \
+             patch("atlas_sim.debug.subprocess.run", return_value=MagicMock(returncode=0, stdout="ok", stderr="")) as symbol:
+            report = debug.crash_report(environment(self.base), self.client, stopped, out, elf=elf)
+        self.assertEqual(report["diagnostics"]["fault-scb.txt"]["moment"], "fault")
+        self.assertEqual(report["diagnostics"]["scb.txt"]["moment"], "exit")
+        self.assertEqual(report["fault_registers"]["PC"]["value"], "0x08009999")
+        self.assertEqual(report["exit_registers"]["PC"]["value"], "0x08002222")
+        self.assertTrue(report["registers"]["BFAR"]["valid"])
+        self.assertEqual(symbol.call_args.args[0][-2:], ["0x08009999", "0x08007777"])
+        self.assertEqual(report["frame"]["sequence"], 16)
+        self.assertEqual(report["frame"]["source"], "lcd-frame.raw")
+        self.assertTrue((out / "frame.png").read_bytes().startswith(b"\x89PNG"))
+        node = self.run / "lcd-frame.raw"
+        node.write_bytes(header[:12] + struct.pack("<I", 17) + header[16:] + pixels)
+        invalid = debug.crash_report(environment(self.base), self.client, stopped, self.base / "invalid")
+        self.assertTrue(invalid["frame"]["missing"])
 
     def test_qemu_scb_memory_dump_uses_cortex_m_word_addresses(self):
         fields = debug._registers({"scb.txt":

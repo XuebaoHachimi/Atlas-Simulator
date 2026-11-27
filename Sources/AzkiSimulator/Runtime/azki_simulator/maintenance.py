@@ -507,6 +507,7 @@ def reset_instance(library_root, instance_id, *, finish_sessions=True, locked_se
     try:
         _sweep(instance, storage, removed)
         if store is not None:
+            removed.extend(store.reap_snapshot_staging())
             repaired = _repair_head(store, storage)
             if repaired:
                 result.update(recovered=True, headRepaired=repaired)

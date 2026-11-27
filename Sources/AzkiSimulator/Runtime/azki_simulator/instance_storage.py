@@ -776,6 +776,31 @@ class InstanceStorage:
     def _ensure(self):
         if self.lock is None: raise ValueError("Instance is closed")
 
+    def reap_snapshot_staging(self):
+        """Reclaim unpublished snapshot directories while holding this instance's lock."""
+        self._ensure()
+        if self.active is not None or os.path.lexists(self.root / "pending.json"):
+            return []
+        removed = []
+        locations = ((self.root.parent / "snapshots", ".save-"), (self.root / "revisions", ".restore-"))
+        for folder, prefix in locations:
+            try:
+                parent = _directory_fd(folder, private=True)
+            except (OSError, ValueError):
+                continue
+            try:
+                for name in sorted(os.listdir(parent)):
+                    if not name.startswith(prefix) or not _hex(name[len(prefix):], 32):
+                        continue
+                    try:
+                        if _remove_snapshot_stage(parent, name):
+                            removed.append(str((folder / name).relative_to(self.root.parent)))
+                    except OSError:
+                        continue
+            finally:
+                os.close(parent)
+        return removed
+
     def head(self):
         self._ensure()
         path = self.root / "head.json"
@@ -1300,6 +1325,35 @@ class SnapshotError(ValueError):
     code = "snapshot_error"
 
 
+def _remove_snapshot_stage(parent, name):
+    """Remove an owned, flat staging directory through verified directory descriptors."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        uid = os.geteuid()
+        if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700 or info.st_dev != os.fstat(parent).st_dev:
+            return False
+        files = []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                child = entry.stat(follow_symlinks=False)
+                # Staging contains only ordinary files. Validate every entry
+                # before unlinking any of them.
+                if (not stat.S_ISREG(child.st_mode) or child.st_uid != uid
+                        or child.st_dev != info.st_dev or child.st_nlink != 1):
+                    return False
+                files.append(entry.name)
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            return False
+        for filename in files:
+            os.unlink(filename, dir_fd=fd)
+        os.rmdir(name, dir_fd=parent)
+        return True
+    finally:
+        os.close(fd)
+
+
 def _snapshot_files(folder, *, revision=False):
     os.close(_directory_fd(folder, private=True))
     files = {}
@@ -1520,6 +1574,7 @@ def named_snapshot(library_root, instance_id, operation, *, name=None, force=Fal
     with closing(store):
         if operation in ("save", "restore") and os.path.lexists(root / "pending.json"):
             raise SnapshotError("实例存在未结算的存储事务（pending.json）")
+        store.reap_snapshot_staging()
         folder = root.parent / "snapshots"
         if operation == "save" and not os.path.lexists(folder):
             folder.mkdir(mode=0o700)

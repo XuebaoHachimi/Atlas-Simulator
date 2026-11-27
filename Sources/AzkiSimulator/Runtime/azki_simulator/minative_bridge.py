@@ -71,20 +71,16 @@ class MinativeSessionBridge(SessionBridge):
         self._frames_worker = None
 
     def _verified_run_root(self):
-        candidates = [Path(self.run_root)] if self.run_root else self.root.glob("m-*")
-        verified = []
-        for path in candidates:
-            if path.parent != self.root or not re.fullmatch(r"m-[0-9a-f]{12}", path.name):
-                continue
-            try:
-                fd = _directory_fd(path, private=True)
-                try:
-                    verified.append((os.fstat(fd).st_mtime_ns, str(path)))
-                finally:
-                    os.close(fd)
-            except (OSError, ValueError):
-                continue
-        return max(verified)[1] if verified else None
+        if self.run_root is None:
+            return None
+        path = Path(self.run_root)
+        if path.parent != self.root or not re.fullmatch(r"m-[0-9a-f]{12}", path.name):
+            return None
+        try:
+            os.close(_directory_fd(path, private=True))
+        except (OSError, ValueError):
+            return None
+        return str(path)
 
     def status(self):
         details = self.adapter.status() if self.adapter else {}

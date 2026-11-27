@@ -51,9 +51,14 @@ def parser():
     item.add_argument("--gdb", action="store_true")
     item.add_argument("--gdb-port", type=int)
     item.add_argument("--gdb-wait", action="store_true")
+    item.add_argument("--skip-oobe", action=argparse.BooleanOptionalAction, default=None)
+    item.add_argument("--virtual-serial")
+    item.add_argument("--virtual-address")
     timeout(item, 90)
     item = lifecycle("down", "Reap the guest, optionally commit, and archive logs")
-    item.add_argument("--commit", action="store_true")
+    mode = item.add_mutually_exclusive_group()
+    mode.add_argument("--commit", action="store_true")
+    mode.add_argument("--discard", action="store_true", help="Release only a verified, already rolled-back transaction")
     item.add_argument("--tail-frame")
     item.add_argument("--export-logs", metavar="DIRECTORY")
     timeout(item, 60)
@@ -157,12 +162,14 @@ def parser():
             item.add_argument("name")
         if name == "save":
             item.add_argument("--force", action="store_true")
+        if name in ("save", "restore"):
+            timeout(item, 90)
 
     lifecycle("gdb", "Read the loopback GDB endpoint")
     item = top.add_parser("crash-report", help="Collect crash evidence and optionally symbolize ARM addresses")
     item.add_argument("destination")
     item.add_argument("--elf")
-    item = top.add_parser("matrix", help="Run a five-model Atlas Hub acceptance recipe")
+    item = group("matrix", "Run a five-model Atlas Hub acceptance recipe").add_parser("run")
     item.add_argument("recipe")
     item.add_argument("--output", "-o", required=True)
     item.add_argument("--jobs", type=int, default=3)
@@ -189,11 +196,12 @@ def run(sim, args):
         if target is None:
             raise AtlasError("usage", "up requires an alias or instance UUID", exit_code=2)
         return sim.up(target, profile=args.profile, timeout=args.timeout, gdb=args.gdb,
-                      gdb_port=args.gdb_port, gdb_wait=args.gdb_wait)
+                      gdb_port=args.gdb_port, gdb_wait=args.gdb_wait, skip_oobe=args.skip_oobe,
+                      virtual_serial=args.virtual_serial, virtual_address=args.virtual_address)
     if cmd in ("down", "reboot"):
         options = {"tail_frame": args.tail_frame, "export_logs": args.export_logs, "timeout": args.timeout}
         if cmd == "down":
-            options["commit"] = args.commit
+            options.update(commit=args.commit, discard=args.discard)
         return getattr(sim, cmd)(target, **options)
     if cmd == "ps":
         return sim.ps(args.discover)
@@ -211,7 +219,8 @@ def run(sim, args):
         serve(sim)
         return None
     if cmd == "snapshot":
-        return snapshots.snapshot(sim, act, target, getattr(args, "name", None), force=getattr(args, "force", False))
+        return snapshots.snapshot(sim, act, target, getattr(args, "name", None), force=getattr(args, "force", False),
+                                  timeout=getattr(args, "timeout", 90))
     if cmd == "param":
         return params.parameters(sim, args.instance or target, key=getattr(args, "key", None),
                                  value=json.loads(args.value) if act == "set" else None, live=args.live)
@@ -290,6 +299,8 @@ def _global_options(argv):
             head += [token, value]
         else:
             tail.append(token)
+    if len(tail) > 1 and tail[0] == "matrix" and tail[1] not in ("run", "-h", "--help"):
+        tail.insert(1, "run")
     return head + tail
 
 

@@ -1,6 +1,8 @@
 """Own CLI helpers and storage transactions, or borrow a GUI session."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -10,14 +12,15 @@ import signal
 import subprocess
 import sys
 
-from . import AtlasError, Deadline, local_json, path, private_dir, reap_in_background, write_json
-from .client import Client, is_uuid, unix_path
+from . import AtlasError, Deadline, local_json, open_regular, path, private_dir, reap_in_background, write_json
+from .client import Client, unix_path
 from .env import Environment
 from .registry import Registry, alias
 
 TMP_ROOT = Path("/private/tmp")
 _CONTAINER = re.compile(r"atl-[0-9a-f]{8}")
 _DEEPEST_SOCKET = "session/m-000000000000/tmp/q66-qmp-12345678/input.sock"
+_STOPPED_PHASES = {"stopped", "committed", "archived", "retiring", "helper_exited"}
 
 
 def reserve():
@@ -70,6 +73,49 @@ def _start(client, deadline):
     return state
 
 
+def _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, virtual_address):
+    options = {"skipOOBE": True}
+    if instance:
+        result = env.call("instance-parameters", "--instance-id", instance["uuid"],
+                          "--profile-id", profile, timeout=deadline.check())
+        options = result.get("start_options")
+        if not isinstance(options, dict) or type(options.get("skipOOBE")) is not bool:
+            raise AtlasError("boot_options_unverified", "Runtime did not report valid persisted startup options")
+        options = dict(options)
+    if skip_oobe is not None:
+        if type(skip_oobe) is not bool:
+            raise AtlasError("invalid_boot_options", "skip_oobe must be boolean", exit_code=2)
+        options["skipOOBE"] = skip_oobe
+    if virtual_serial is not None or virtual_address is not None:
+        options["virtualIdentity"] = {"serial": virtual_serial, "address": virtual_address}
+    identity = options.get("virtualIdentity")
+    if identity is not None and (not instance or not isinstance(identity, dict)
+            or not isinstance(identity.get("serial"), str) or not identity["serial"]
+            or not isinstance(identity.get("address"), str)
+            or re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", identity["address"]) is None):
+        raise AtlasError("invalid_boot_options", "Virtual serial and uppercase BT address require an owned persistent instance", exit_code=2)
+    return options
+
+
+def _verify_virtual_identity(session, binding, expected):
+    directory = session / "instance-data"
+    filename = "virtual-peer-state.json"
+    try:
+        if binding.get("virtualPeerEnabled") is not True or binding.get("virtualPeerStatePath") != str(directory / filename):
+            raise ValueError("Runtime did not enable the requested virtual identity")
+        with private_dir(directory) as fd, os.fdopen(open_regular(filename, fd, private=True), "rb") as stream:
+            data = stream.read(65537)
+        if len(data) > 65536 or hashlib.sha256(data).hexdigest() != binding.get("virtualPeerStateSHA256"):
+            raise ValueError("Virtual identity record does not match its storage binding")
+        record = json.loads(data)
+        identity = record["identity"]
+        if (record["instanceID"] != binding["instanceID"] or not isinstance(identity, dict)
+                or any(identity.get(field) != expected[field] for field in ("serial", "address"))):
+            raise ValueError("Virtual identity record differs from requested serial or address")
+    except (AtlasError, OSError, ValueError, KeyError, TypeError) as error:
+        raise AtlasError("boot_identity_unverified", str(error)) from error
+
+
 class Simulator:
     def __init__(self, env=None):
         self.env = env or Environment.discover()
@@ -97,7 +143,7 @@ class Simulator:
 
     def status(self, target=None, timeout=None):
         item = self.registry.session(target)
-        if item["phase"] in {"stopped", "committed", "archived", "retiring", "helper_exited"}:
+        if item["phase"] in _STOPPED_PHASES:
             state = item["stopped"]
         else:
             state = self.client_for(item).request("status", timeout=timeout)
@@ -122,47 +168,58 @@ class Simulator:
         name = alias(name or client.id)
         item = {"alias": name, "id": client.id, "session": str(session), "phase": "attached",
                 "borrowed": True, "profile": observed.get("profileID"), "instance_id": None}
-        with self.registry.lock("lifecycle:" + name), self.registry.edit() as data:
-            if (name in data["sessions"] or name in data["instances"]
-                    or any(row.get("id") == client.id for row in data["sessions"].values())):
-                raise AtlasError("alias_exists", "Alias or session already registered")
-            data["sessions"][name] = item
+        with self.registry.lock("lifecycle:" + name):
+            self.registry.attach(item)
         return item
 
     def detach(self, target=None):
-        item = self.registry.session(target)
-        with self.registry.lock("lifecycle:" + item["alias"]), self.registry.edit() as data:
-            current = data["sessions"].get(item["alias"])
-            if current != item or not item["borrowed"]:
+        with self._locked_session(target) as item:
+            if not item["borrowed"]:
                 raise AtlasError("detach_refused", "Only a currently borrowed session can be detached")
-            del data["sessions"][item["alias"]]
+            self.registry.remove_session(item)
         return {"status": "detached", "sessionID": item["id"], "borrowed": True}
 
-    def up(self, target, *, profile=None, timeout=90, gdb=False, gdb_port=None, gdb_wait=False):
+    def up(self, target, *, profile=None, timeout=90, gdb=False, gdb_port=None, gdb_wait=False,
+           skip_oobe=None, virtual_serial=None, virtual_address=None):
         instance = self.registry.instance(target) if profile is None else None
         name = instance["alias"] if instance else alias(target)
         with self.registry.lock("lifecycle:" + name):
-            return self._up(name, instance, profile, timeout, gdb or gdb_wait or gdb_port is not None, gdb_port, gdb_wait)
+            return self._up(name, instance, profile, timeout, gdb or gdb_wait or gdb_port is not None, gdb_port, gdb_wait,
+                            skip_oobe=skip_oobe, virtual_serial=virtual_serial, virtual_address=virtual_address)
 
-    def _up(self, name, instance, profile, timeout, gdb, gdb_port, gdb_wait, *, env=None):
+    def _up(self, name, instance, profile, timeout, gdb, gdb_port, gdb_wait, *, env=None,
+            skip_oobe=None, virtual_serial=None, virtual_address=None):
         deadline = Deadline(timeout)
         env = env or self.env
         profile = instance["profile"] if instance else profile
         if gdb_port is not None and (type(gdb_port) is not int or not 0 <= gdb_port <= 65535):
             raise AtlasError("invalid_port", "GDB port must be 0–65535", exit_code=2)
-        data = self.registry.read()
-        if name in data["sessions"] or (instance is None and name in data["instances"]):
-            raise AtlasError("session_exists", f"Existing instance or session owns alias {name}")
+        previous = self.registry.read()["sessions"].get(name)
+        if previous is not None:
+            previous = self.registry.session(name)
+            if not self._clear_clean_preparation(previous):
+                raise AtlasError("session_exists", f"Existing session owns alias {name}", session=previous)
+        options = _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, virtual_address)
         root, nonce, identity = reserve()
         session = root / "session"
         item = {"alias": name, "profile": profile, "instance_id": instance["uuid"] if instance else None,
                 "session": str(session), "container": str(root), "container_identity": identity,
                 "borrowed": False, "phase": "preparing", "environment": env.pins(),
-                "gdb": {"enabled": gdb, "port": gdb_port, "wait": gdb_wait}}
-        self.registry.save_session(item)
+                "gdb": {"enabled": gdb, "port": gdb_port, "wait": gdb_wait},
+                "boot_overrides": {"skip_oobe": skip_oobe, "virtual_serial": virtual_serial,
+                                   "virtual_address": virtual_address}}
+        try:
+            self.registry.claim_session(item)
+        except BaseException:
+            self._release(item, unprepared=True)
+            raise
         args = ["--profile-id", profile, "--session-root", root, "--reservation-nonce", nonce]
         if instance:
             args += ["--instance-id", instance["uuid"]]
+        args += ["--skip-oobe" if options["skipOOBE"] else "--no-skip-oobe"]
+        if options.get("virtualIdentity"):
+            identity = options["virtualIdentity"]
+            args += ["--virtual-serial", identity["serial"], "--virtual-address", identity["address"]]
         if gdb:
             args += ["--gdb"]
             if gdb_port is not None:
@@ -177,7 +234,10 @@ class Simulator:
             if (prepared.get("id") != client.id or prepared.get("directory") != str(session)
                     or prepared.get("executionApproved") is not True or not isinstance(digest, str)
                     or re.fullmatch(r"[0-9a-f]{64}", digest) is None
-                    or client.descriptor.get("approvalDigest") != digest):
+                    or client.descriptor.get("approvalDigest") != digest
+                    or prepared.get("profileID") != profile or client.descriptor.get("profileID") != profile
+                    or prepared.get("skipOOBE") is not options["skipOOBE"]
+                    or client.descriptor.get("skipOOBE") is not options["skipOOBE"]):
                 raise AtlasError("prepare_unverified", "Runtime preparation identity was not verified")
             item.update(id=client.id, phase="prepared")
             if instance:
@@ -186,10 +246,16 @@ class Simulator:
                 if isinstance(transaction, str):
                     item["transaction_id"] = transaction
                 if (binding.get("available") is not True or binding.get("instanceID") != instance["uuid"]
-                        or not isinstance(transaction, str) or re.fullmatch(r"r-[0-9a-f]{32}", transaction) is None):
+                        or not isinstance(transaction, str) or re.fullmatch(r"r-[0-9a-f]{32}", transaction) is None
+                        or binding.get("sessionRoot") != str(session) or binding.get("libraryRoot") != str(env.library)
+                        or binding.get("profileID") != profile or prepared.get("instanceStorage") != binding or client.descriptor.get("instanceStorage") != binding):
                     raise AtlasError("storage_unavailable", "Runtime did not prepare a verified persistent transaction")
+                if options.get("virtualIdentity"):
+                    _verify_virtual_identity(session, binding, options["virtualIdentity"])
             self.registry.save_session(item)
             command = env.command("serve", session, "--no-discovery", "--approved-identity-sha256", digest)
+            item["helper_launch_requested"] = True
+            self.registry.save_session(item)
             with (root / "helper.log").open("xb") as log:
                 helper = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                           start_new_session=True)
@@ -212,7 +278,11 @@ class Simulator:
             item["phase"] = "running"
             self.registry.save_session(item)
             return {"status": "started", "session": item, "state": state, "first_frame_sequence": first_sequence}
-        except (AtlasError, OSError, ValueError) as error:
+        except (AtlasError, OSError, ValueError, KeyboardInterrupt) as error:
+            if item["phase"] == "preparing" and self._clear_clean_preparation(item):
+                if isinstance(error, (AtlasError, KeyboardInterrupt)):
+                    raise
+                raise AtlasError("up_failed", str(error)) from error
             if not item.get("transaction_id") and instance:
                 try:
                     binding = local_json(session, "instance-storage.json")
@@ -222,10 +292,24 @@ class Simulator:
                     pass
             item["failure"] = str(error)
             self.registry.save_session(item)
+            if isinstance(error, KeyboardInterrupt):
+                raise
             if isinstance(error, AtlasError):
                 error.details["session"] = item
                 raise
             raise AtlasError("up_failed", str(error), session=item) from error
+
+    def _clear_clean_preparation(self, item):
+        if (item["borrowed"] or item["phase"] != "preparing" or item.get("transaction_id")
+                or item.get("id") or item.get("helper_launch_requested") or item.get("helper_pid")
+                or os.path.lexists(item["session"])):
+            return False
+        try:
+            self._release(item, unprepared=True)
+        except (AtlasError, OSError):
+            return False
+        self.registry.remove_session(item)
+        return True
 
     @contextmanager
     def _locked_session(self, target):
@@ -236,84 +320,198 @@ class Simulator:
                 raise AtlasError("session_replaced", "Selected session was replaced before acquiring its lifecycle lock")
             yield current
 
-    def down(self, target=None, *, commit=False, tail_frame=None, export_logs=None, timeout=60):
+    def down(self, target=None, *, commit=False, discard=False, tail_frame=None, export_logs=None, timeout=60):
         with self._locked_session(target) as item:
-            return self._down(item, commit, tail_frame, export_logs, timeout)
+            return self._down(item, commit, tail_frame, export_logs, timeout, discard=discard)
 
-    def _down(self, item, commit, tail_frame, export_logs, timeout):
+    def _down(self, item, commit, tail_frame, export_logs, timeout, *, discard=False):
         from . import logs, vision
 
         if item["borrowed"]:
             raise AtlasError("borrowed_session", "Borrowed GUI sessions can only be detached")
+        if (commit and discard) or (discard and not item.get("instance_id")) or (commit and item.get("rollback_accepted")):
+            raise AtlasError("invalid_stop_intent", "Choose commit or acknowledged rollback for this instance", exit_code=2)
         deadline = Deadline(timeout)
         env = self.env.pinned(item["environment"])
+        if self._clear_clean_preparation(item):
+            return {"status": "not_started", "committed": False}
         if tail_frame:
             item["tail_frame_requested"] = str(path(tail_frame))
+        archives = item.setdefault("archives", {})
+        if item.get("logs_requested"):
+            archives.setdefault(str(logs.destination_path(item["logs_requested"])), None)
         if export_logs:
-            item["logs_requested"] = str(path(export_logs))
+            if self._known_unstarted(item) or item.get("never_started"):
+                raise AtlasError("archive_unavailable", "No run generation exists to archive")
+            destination = logs.destination_path(export_logs)
+            protected = Path(item.get("container") or item["session"])
+            if destination.resolve().is_relative_to(protected):
+                raise AtlasError("invalid_output", "Export outside the owned session container", exit_code=2)
+            if str(destination) not in archives and os.path.lexists(destination):
+                generation = item.get("stopped", {}).get("generation", item.get("generation"))
+                logs.verify_archive(destination, item["id"], generation, final=True, deadline=deadline)
+            archives.setdefault(str(destination), None)
+        item["commit_requested"] = item.get("commit_requested", False) or commit
+        # The stop itself can succeed while its response is lost. Checkpoint
+        # every requested external artifact and the commit intent first.
+        self.registry.save_session(item)
         phase = item["phase"]
         try:
-            if phase not in {"stopped", "committed", "archived", "retiring", "helper_exited"}:
-                client = self.client_for(item)
-                if item.get("tail_frame_requested") and not item.get("tail_frame"):
-                    item["tail_frame"] = vision.capture(env, client, item["tail_frame_requested"])
-                    self.registry.save_session(item)
-                state = client.request("stop", timeout=deadline.check())
-                while state.get("hostProcessRunning") is not False or state.get("cleanup") != "reaped":
-                    deadline.pause()
-                    state = client.request("status", timeout=deadline.check())
-                item.update(phase="stopped", stopped=state)
-            self.registry.save_session(item)
-            if commit and item["instance_id"] and not item.get("commit_receipt"):
-                transaction = item.get("transaction_id")
+            rollback = self._rollback_receipt(item, env) if discard else None
+            if phase not in _STOPPED_PHASES:
+                recovered = None
+                if self._known_unstarted(item):
+                    recovered = {"hostProcessRunning": False, "cleanup": "reaped", "never_started": True}
+                elif rollback:
+                    recovered = self._discard_stop(item, env)
+                if recovered:
+                    item.update(phase="stopped", stopped=recovered, never_started=recovered.get("never_started", False))
+                else:
+                    client = self.client_for(item)
+                    if item.get("tail_frame_requested") and not item.get("tail_frame"):
+                        item["tail_frame"] = vision.capture(env, client, item["tail_frame_requested"])
+                        self.registry.save_session(item)
+                    self._stop(item, client, deadline)
+                self.registry.save_session(item)
+            transaction = item.get("transaction_id")
+            if discard:
+                item["rollback_receipt"] = rollback
+                item["rollback_accepted"] = True
+                self.registry.save_session(item)
+            if item["commit_requested"] and item["instance_id"] and not item.get("commit_receipt") and not item.get("rollback_accepted"):
                 if not transaction:
                     raise AtlasError("commit_unverified", "Prepared transaction ID is missing")
                 receipt = env.call("instance-storage-finish", "--instance-id", item["instance_id"],
                                    "--session", item["session"], timeout=deadline.check())
                 if receipt.get("transactionID") != transaction or receipt.get("committed") is not True:
-                    raise AtlasError("commit_unverified", "Runtime did not commit the original transaction",
-                                     receipt=receipt)
+                    if receipt.get("committed") is False:
+                        try:
+                            item["rollback_receipt"] = self._rollback_receipt(item, env)
+                        except AtlasError:
+                            pass
+                    code = "storage_rolled_back" if item.get("rollback_receipt") else "commit_unverified"
+                    raise AtlasError(code, "Runtime did not commit the original transaction", receipt=receipt)
                 item.update(commit_receipt=receipt, phase="committed")
                 self.registry.save_session(item)
-            if item.get("logs_requested") and item.get("archived_to") != item["logs_requested"]:
-                client = self.client_for(item)
-                report = logs.export(client, item["stopped"], item["logs_requested"], deadline=deadline)
-                if not report["complete"]:
-                    raise AtlasError("archive_incomplete", "Runtime cannot prove a byte-zero log archive", receipt=report)
-                item.update(archived_to=item["logs_requested"], log_archive=report, phase="archived")
-                self.registry.save_session(item)
-            if item["instance_id"] and not item.get("commit_receipt"):
+            for destination, archived in archives.items():
+                if archived is None:
+                    if item.get("never_started"):
+                        raise AtlasError("archive_unavailable", "No run generation exists to archive")
+                    report = logs.export(self.client_for(item), item["stopped"], destination, deadline=deadline)
+                    if report.get("complete") is not True:
+                        raise AtlasError("archive_incomplete", "Runtime cannot prove a byte-zero log archive", receipt=report)
+                    archives[destination] = report
+                    self.registry.save_session(item)
+            if item["instance_id"] and not item.get("commit_receipt") and not item.get("rollback_accepted"):
                 return {"status": "stopped_uncommitted", "committed": False, "hostProcessRunning": False,
-                        "cleanup": "reaped", "transactionID": item.get("transaction_id"), "session": item}
+                        "cleanup": "reaped", "transactionID": transaction, "session": item}
+            for destination, receipt in archives.items():
+                logs.verify_archive(destination, item["id"], item["stopped"].get("generation"),
+                                    final=True, expected=receipt, deadline=deadline)
             if item["phase"] != "helper_exited":
                 item["phase"] = "retiring"
                 self.registry.save_session(item)
                 self._retire(item, deadline)
                 item["phase"] = "helper_exited"
                 self.registry.save_session(item)
+            # Recheck after helper exit, immediately before releasing raw logs.
+            for destination, receipt in archives.items():
+                logs.verify_archive(destination, item["id"], item["stopped"].get("generation"),
+                                    final=True, expected=receipt, deadline=deadline)
             self._release(item)
-            item["phase"] = "released"
-            with self.registry.edit() as data:
-                del data["sessions"][item["alias"]]
-                if item.get("transaction_id"):
-                    data["transactions"][item["transaction_id"]].update(phase="released")
-            return {"status": "stopped", "hostProcessRunning": False, "cleanup": "reaped",
-                    "transactionID": item.get("transaction_id"),
-                    "committed": bool(item.get("commit_receipt")), "receipt": item.get("commit_receipt"),
-                    "tail_frame": item.get("tail_frame"), "logs": item.get("log_archive")}
+            self.registry.remove_session(item, phase="released")
+            rolled_back = item.get("rollback_accepted", False)
+            return {"status": "rolled_back" if rolled_back else "stopped", "hostProcessRunning": False,
+                    "cleanup": "reaped", "transactionID": transaction, "committed": bool(item.get("commit_receipt")),
+                    "receipt": item.get("commit_receipt") or item.get("rollback_receipt"),
+                    "tail_frame": item.get("tail_frame"), "logs": next(reversed(archives.values()), None),
+                    "archives": list(archives.values())}
         except (AtlasError, OSError, ValueError) as error:
             self.registry.save_session(item)
             code = error.code if isinstance(error, AtlasError) else "down_failed"
             details = dict(error.details) if isinstance(error, AtlasError) else {}
-            details.update(status="stopped_uncommitted" if item.get("stopped") and not item.get("commit_receipt")
-                           and item["instance_id"] else "retained_for_recovery",
-                           committed=bool(item.get("commit_receipt")), transactionID=item.get("transaction_id"), session=item)
+            status = "retained_for_recovery"
+            if item.get("stopped") and not item.get("commit_receipt") and item["instance_id"]:
+                status = "stopped_rolled_back" if item.get("rollback_receipt") else "stopped_uncommitted"
+            details.update(status=status, committed=bool(item.get("commit_receipt")),
+                           transactionID=item.get("transaction_id"), session=item)
             if item.get("stopped"):
                 details.update(hostProcessRunning=False, cleanup="reaped")
             raise AtlasError(code, str(error), exit_code=getattr(error, "exit_code", 1), **details) from error
 
+    def _stop(self, item, client, deadline):
+        def reaped(state):
+            return state.get("hostProcessRunning") is False and state.get("cleanup") == "reaped"
+
+        state = client.request("status", timeout=deadline.check()) if item.get("stop_requested") else None
+        if state is None or (not reaped(state) and state.get("adapterState") != "stopping"):
+            item["stop_requested"] = True
+            self.registry.save_session(item)
+            state = client.request("stop", timeout=deadline.check())
+        while not reaped(state):
+            deadline.pause()
+            state = client.request("status", timeout=deadline.check())
+        item.update(phase="stopped", stopped=state)
+
+    def _known_unstarted(self, item):
+        root = Path(item["session"])
+        return (item["phase"] in {"prepared", "preparing"} and not item.get("helper_launch_requested")
+                and not item.get("helper_pid") and not os.path.lexists(root / "control.sock")
+                and not os.path.lexists(root / "native-broker") and not any(root.glob("m-*")))
+
+    def _discard_stop(self, item, env):
+        """Recover stopped state only with host evidence when the socket is gone."""
+        root = Path(item["session"])
+        if os.path.lexists(root / "control.sock") or process_identity(item.get("helper_pid")) is not None:
+            return None
+        if (item["phase"] in {"prepared", "preparing"} and not os.path.lexists(root / "native-broker")
+                and not any(root.glob("m-*"))):
+            return {"hostProcessRunning": False, "cleanup": "reaped", "never_started": True}
+
+        from . import logs
+
+        try:
+            client = self.client_for(item)
+            binding = local_json(root, "instance-storage.json", private=True)
+            plan = local_json(root, "backend-plan.json", 16 << 20, private=True)
+            if (plan.get("approvalDigest") != client.descriptor.get("approvalDigest")
+                    or plan.get("identity", {}).get("instanceStorage") != binding
+                    or plan.get("approvalDigest") != env.module("minative")._digest(plan["identity"])):
+                raise ValueError("Runtime plan no longer matches the owned transaction")
+            completed = env.module("developer_storage").read_completion(root, plan, binding)
+            state = {"hostProcessRunning": False, "cleanup": "reaped", "generation": item.get("generation"),
+                     "runRoot": str(root / completed["run"])}
+            with logs.run_directory(client, state):
+                return state
+        except (AtlasError, OSError, ValueError, KeyError, TypeError) as error:
+            raise AtlasError("stop_unverified", "Cannot verify reaped host processes without the helper") from error
+
+    def _rollback_receipt(self, item, env):
+        session = Path(item["session"])
+        transaction = item.get("transaction_id")
+        try:
+            binding = local_json(session, "instance-storage.json", private=True)
+            receipt = local_json(session, "instance-storage-result.json", private=True)
+        except (AtlasError, OSError, ValueError) as error:
+            raise AtlasError("rollback_unverified", "Runtime has no verifiable durable rollback receipt") from error
+        previous = binding.get("previousRevision")
+        if (not isinstance(transaction, str) or re.fullmatch(r"r-[0-9a-f]{32}", transaction) is None
+                or (previous is not None and (not isinstance(previous, str)
+                    or re.fullmatch(r"r-[0-9a-f]{32}", previous) is None or previous == transaction))
+                or binding.get("available") is not True
+                or binding.get("transactionID") != transaction or binding.get("instanceID") != item["instance_id"]
+                or binding.get("sessionRoot") != item["session"] or binding.get("libraryRoot") != str(env.library)
+                or receipt.get("instanceID") != item["instance_id"] or receipt.get("transactionID") != transaction
+                or receipt.get("ok") is not True or type(receipt.get("version")) is not int or receipt["version"] != 1
+                or receipt.get("committed") is not False or receipt.get("consistency") != "previous-snapshot-preserved"
+                or "previousRevision" not in binding or "previousRevision" not in receipt or "revision" not in receipt
+                or receipt["previousRevision"] != binding["previousRevision"]
+                or receipt["revision"] != binding["previousRevision"]):
+            raise AtlasError("rollback_unverified", "Rollback receipt does not match the owned instance transaction")
+        return receipt
+
     def _retire(self, item, deadline):
-        pid = item["helper_pid"]
+        pid = item.get("helper_pid")
         token = item.get("helper_identity")
         current = process_identity(pid)
         if current is None or current != token:
@@ -329,16 +527,22 @@ class Simulator:
         while process_identity(pid) == token:
             deadline.pause(.05)
 
-    def _release(self, item):
+    def _release(self, item, *, unprepared=False):
         root = Path(item["container"])
         if (root.parent != TMP_ROOT or not _CONTAINER.fullmatch(root.name)
                 or Path(item["session"]) != root / "session" or not shutil.rmtree.avoids_symlink_attacks):
             raise AtlasError("unsafe_release", "Refusing to release a directory outside the Atlas session namespace")
         if not os.path.lexists(root):
             return  # Release succeeded before the registry update.
-        with private_dir(root) as fd, private_dir(Path(item["session"])) as session_fd:
+        with ExitStack() as stack:
+            fd = stack.enter_context(private_dir(root))
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(session_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if unprepared:
+                if os.path.lexists(item["session"]):
+                    raise AtlasError("unsafe_release", "A prepared session appeared while claiming the container")
+            else:
+                session_fd = stack.enter_context(private_dir(Path(item["session"])))
+                fcntl.flock(session_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             info = os.fstat(fd)
             live = root.lstat()
             if [info.st_dev, info.st_ino] != item["container_identity"] or (live.st_dev, live.st_ino) != (info.st_dev, info.st_ino):
@@ -365,5 +569,6 @@ class Simulator:
                 raise AtlasError("commit_unverified", "Reboot requires successful storage commit", receipt=stopped)
             gdb = item["gdb"]
             launched = self._up(instance["alias"], instance, None, deadline.check(), gdb["enabled"],
-                                gdb["port"], gdb["wait"], env=self.env.pinned(item["environment"]))
+                                gdb["port"], gdb["wait"], env=self.env.pinned(item["environment"]),
+                                **item.get("boot_overrides", {}))
             return {**launched, "status": "rebooted", "previous": stopped}

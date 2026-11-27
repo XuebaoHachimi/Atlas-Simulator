@@ -39,6 +39,12 @@ class SnapshotContracts(unittest.TestCase):
     def snapshot(self, op, name=None, **kwargs):
         return storage.named_snapshot(self.library, self.identifier, op, name=name, **kwargs)
 
+    def stage(self, parent, operation):
+        folder = parent / f".{operation}-{uuid.uuid4().hex}"
+        folder.mkdir(mode=0o700)
+        (folder / "nand-data.bin").write_bytes(b"partial clone")
+        return folder
+
     def commit(self, marker, *, nor=False, virtual_state=None, retire=False):
         profile = storage.NOR_PROFILE if nor else "q66@4.100.071"
         fw = storage.Firmware(MODEL, profile, 0, storage.BLOCK, DATA_FORMAT,
@@ -196,6 +202,77 @@ class SnapshotContracts(unittest.TestCase):
         self.assertEqual(self.head_path.read_bytes(), head)
         self.assertEqual(set((self.root / "revisions").iterdir()), revisions)
         self.assertEqual(list(self.root.glob(".json-*")), [])
+
+    def test_reaps_stages_left_by_interrupted_snapshot_processes(self):
+        self.commit(b"original")
+        checkpoint = self.snapshot("save", "Checkpoint")["snapshot"]
+        head = self.head_path.read_bytes()
+        program = """
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from azki_simulator import instance_storage as storage
+
+copy_file = storage._copy_snapshot_file
+def interrupted_copy(source, target):
+    copy_file(source, target)
+    os._exit(73)
+
+storage._copy_snapshot_file = interrupted_copy
+storage.named_snapshot(Path(sys.argv[2]), sys.argv[3], sys.argv[4], name=sys.argv[5])
+"""
+        for operation, parent, name in (("save", self.folder, "Interrupted"),
+                                        ("restore", self.root / "revisions", "Checkpoint")):
+            with self.subTest(operation=operation):
+                process = subprocess.run(
+                    [sys.executable, "-B", "-c", program, str(RUNTIME), str(self.library),
+                     self.identifier, operation, name], capture_output=True, text=True, check=False)
+                self.assertEqual(process.returncode, 73, process.stderr)
+                stages = list(parent.glob(f".{operation}-*"))
+                self.assertEqual(len(stages), 1)
+                self.assertTrue(list(stages[0].iterdir()))
+                self.assertEqual(self.snapshot("list")["snapshots"], [checkpoint])
+                self.assertFalse(stages[0].exists())
+                self.assertEqual(self.head_path.read_bytes(), head)
+
+    def test_stage_cleanup_is_skipped_with_a_held_lock_or_pending_transaction(self):
+        self.commit(b"original")
+        checkpoint = self.snapshot("save", "Checkpoint")["snapshot"]
+        saved = self.stage(self.folder, "save")
+        restored = self.stage(self.root / "revisions", "restore")
+        with closing(storage.InstanceStorage(self.root)) as store:
+            with self.assertRaisesRegex(ValueError, "正在使用"):
+                self.snapshot("list")
+            self.assertTrue(saved.is_dir() and restored.is_dir())
+            store.begin(storage.Firmware(MODEL, "q66@4.100.071", 0, storage.BLOCK, DATA_FORMAT))
+        self.assertEqual(self.snapshot("list")["snapshots"], [checkpoint])
+        self.assertTrue(saved.is_dir() and restored.is_dir())
+
+    def test_reset_reaps_only_private_stages_in_their_expected_directories(self):
+        self.commit(b"original")
+        checkpoint = self.snapshot("save", "Checkpoint")["snapshot"]
+        revisions = self.root / "revisions"
+        head = self.head_path.read_bytes()
+        valid = [self.stage(self.folder, "save"), self.stage(revisions, "restore")]
+        outside = self.stage(self.base, "save")
+        misplaced = self.stage(revisions, "save")
+        renamed = self.folder / ".save-user-data"
+        renamed.mkdir(mode=0o700)
+        linked = self.folder / f".save-{uuid.uuid4().hex}"
+        linked.symlink_to(outside, target_is_directory=True)
+        unsafe = self.stage(revisions, "restore")
+        (unsafe / "link").symlink_to(outside / "nand-data.bin")
+
+        result = reset_instance(self.library, self.identifier)
+        self.assertCountEqual(result["removed"], [str(path.relative_to(self.instance)) for path in valid])
+        self.assertTrue(all(not path.exists() for path in valid))
+        self.assertTrue(all(path.exists() for path in (outside, misplaced, renamed, linked, unsafe)))
+        self.assertTrue(linked.is_symlink())
+        self.assertEqual((outside / "nand-data.bin").read_bytes(), b"partial clone")
+        self.assertEqual((unsafe / "nand-data.bin").read_bytes(), b"partial clone")
+        self.assertEqual(self.head_path.read_bytes(), head)
+        self.assertEqual(self.snapshot("list")["snapshots"], [checkpoint])
 
     def test_xring_emmc_save_restore_through_sparse_copy_fallback(self):
         identifier = str(uuid.uuid4())

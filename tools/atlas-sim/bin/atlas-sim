@@ -6,4 +6,4 @@ python="$engine/python/bin/python3.12"
 if [ ! -x "$python" ]; then
     python=python3
 fi
-PYTHONPATH="$base${PYTHONPATH:+:$PYTHONPATH}" exec "$python" -B -m atlas_sim.cli "$@"
+exec "$python" -I -S -B -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from atlas_sim.cli import main; raise SystemExit(main())' "$base" "$@"

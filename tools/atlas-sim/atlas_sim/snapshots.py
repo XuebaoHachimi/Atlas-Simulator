@@ -1,10 +1,11 @@
 """Forward named APFS snapshots to the Runtime owning the instance storage."""
-from . import AtlasError
+from . import AtlasError, Deadline
 
 
-def snapshot(simulator, action, target, name=None, *, force=False):
+def snapshot(simulator, action, target, name=None, *, force=False, timeout=90):
     if action not in {"save", "list", "restore", "delete"} or (action != "list" and not name):
         raise AtlasError("invalid_snapshot", "Snapshot action or name missing", exit_code=2)
+    deadline = Deadline(timeout)
     instance = simulator.registry.instance(target)
     with simulator.registry.lock("lifecycle:" + instance["alias"]):
         current = simulator.registry.read()["sessions"].get(instance["alias"])
@@ -15,4 +16,4 @@ def snapshot(simulator, action, target, name=None, *, force=False):
             args += ["--name", name]
         if force and action == "save":
             args += ["--force"]
-        return simulator.env.call("instance-snapshot-" + action, *args, timeout=90)
+        return simulator.env.call("instance-snapshot-" + action, *args, timeout=deadline.check())

@@ -66,7 +66,7 @@ class Environment:
     def command(self, action, *args, bundled=False):
         if not self.runtime.is_file():
             raise AtlasError("runtime_unavailable", f"Runtime script not found: {self.runtime}")
-        command = [str(self.python), "-B", str(self.runtime), action, *map(str, args)]
+        command = [str(self.python), "-I", "-S", "-B", str(self.runtime), action, *map(str, args)]
         if bundled:
             command += ["--engine-root", str(self.engine), "--library-root", str(self.library)]
         return command
@@ -97,7 +97,10 @@ class Environment:
         """Use the exact checkout's pure-Python readers, without invoking a CLI."""
         with _IMPORT_LOCK:
             root = str(self.runtime.parent)
-            if root not in sys.path:
+            package = sys.modules.get("azki_simulator")
+            if package is not None and not Path(getattr(package, "__file__", "") or ".").resolve().is_relative_to(self.runtime.parent):
+                raise AtlasError("runtime_conflict", "A different Runtime is already loaded in this Python process")
+            if not sys.path or sys.path[0] != root:
                 sys.path.insert(0, root)
             try:
                 module = importlib.import_module("azki_simulator." + name)

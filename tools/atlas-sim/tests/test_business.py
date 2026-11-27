@@ -1,6 +1,10 @@
 import base64
+import hashlib
 import io
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 import threading
 import unittest
@@ -8,9 +12,10 @@ from unittest.mock import MagicMock, patch
 import uuid
 
 from support import environment, fixture, make_session
-from atlas_sim import AtlasError
-from atlas_sim import gestures, matrix, mcp_server, packages, params, snapshots
+from atlas_sim import AtlasError, write_json
+from atlas_sim import cli, gestures, matrix, mcp_server, packages, params, snapshots
 from atlas_sim.client import Client
+from atlas_sim.env import Environment
 from atlas_sim.session import Simulator
 
 
@@ -27,6 +32,7 @@ class PackageTests(unittest.TestCase):
         self.source = self.root / "watchface.bin"
         self.source.write_bytes(b"sample payload")
         self.target_id = "123456789012"
+        self.device_id = "L00000000001"
         self.ready = {"sessionID": "peer", "generation": 3, "authenticated": True, "transportReady": True}
         self.host = {"hostProcessRunning": True, "generation": 81}
 
@@ -48,21 +54,28 @@ class PackageTests(unittest.TestCase):
                 return self.host
             self.assertGreater(timeout, args["connectionTimeoutSeconds"])
             if command == "guest-status":
-                return {**self.ready, "generation": 4} if calls.count(command) > 1 else {**self.ready, "authenticated": False}
+                number = calls.count(command)
+                if number <= 2:
+                    return {**self.ready, "authenticated": False, "authPhase": "idle",
+                            "connectAvailable": number == 2}
+                return {**self.ready, "generation": 4}
             self.assertEqual(args["expected_session_id"], "peer")
             self.assertEqual(args["expected_generation"], 3 if command == "guest-connect" else 4)
             if command == "guest-connect":
+                self.assertEqual(calls.count("guest-status"), 2)
                 return {**self.ready, "transportReady": False}
             if command == "guest-install":
                 node = self.session / "incoming" / args["fileName"]
                 self.assertRegex(node.name, r"^[a-f0-9-]{36}\.bin$")
                 self.assertEqual(node.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(node.read_bytes(), self.source.read_bytes())
-                active = self._operation("install", guestInstallerAccepted=True)
+                active = self._operation("install", guestInstallerAccepted=True,
+                                         sourcePackageID=self.target_id, sourcePackageSHA256=args["sha256"],
+                                         packageID=self.device_id)
             if command == "guest-select":
-                self.assertEqual(args["identifier"], self.target_id)
+                self.assertEqual(args["identifier"], self.device_id)
                 active = self._operation("watchface-select", guestSelectionVerified=True,
-                                         targetInventory={"id": self.target_id, "current": True})
+                                         targetInventory={"id": self.device_id, "current": True})
             if command == "guest-operation":
                 return active
             return {"operationID": self.operation}
@@ -71,9 +84,22 @@ class PackageTests(unittest.TestCase):
              patch("atlas_sim.packages.inspect", return_value={"metadata": {"faceID": self.target_id}}):
             result = packages.install(self.env, self.client, self.source, select=True)
         self.assertTrue(result["selected"])
-        self.assertEqual(calls, ["status", "guest-status", "guest-connect", "guest-status", "status",
-                                 "guest-install", "guest-operation", "guest-select", "guest-operation"])
+        self.assertEqual(calls, ["status", "guest-status", "guest-status", "status", "guest-connect",
+                                 "guest-status", "status", "guest-install", "guest-operation",
+                                 "guest-select", "guest-operation"])
         self.assertEqual(list((self.session / "incoming").iterdir()), [])
+
+    def test_select_refuses_unbound_source_or_invalid_device_id(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        evidence = {"sourcePackageID": self.target_id, "sourcePackageSHA256": digest, "packageID": self.device_id}
+        for bad in ({"sourcePackageID": self.device_id}, {"sourcePackageSHA256": "0" * 64}, {"packageID": "bad"}):
+            receipt = self._operation("install", guestInstallerAccepted=True, **{**evidence, **bad})
+            with self.subTest(bad=bad), patch.object(self.client, "request",
+                    side_effect=[*self._connected(), {"operationID": self.operation}, receipt]) as request, \
+                 patch("atlas_sim.packages.inspect", return_value={"metadata": {"faceID": self.target_id}}):
+                with self.assertRaisesRegex(AtlasError, "does not bind staged bytes"):
+                    packages.install(self.env, self.client, self.source, select=True)
+                self.assertNotIn("guest-select", [call.args[0] for call in request.call_args_list])
 
     def test_unknown_outcome_is_never_retried_and_retains_incoming(self):
         outcomes = (
@@ -135,27 +161,45 @@ class PackageTests(unittest.TestCase):
 
 
 class InputTests(unittest.TestCase):
-    def test_segmented_drag_and_percentage_bounds(self):
+    def test_long_drag_has_one_contact_and_one_final_release(self):
         client = MagicMock(geometry=(336, 480))
-        batches = []
+        events = []
 
         def request(cmd, args=None, timeout=None):
             if cmd == "status":
                 return {"generation": 10, "hostProcessRunning": True}
-            batch = args["batch"]
-            batches.append(batch)
-            return {"completed": True, "releaseAccepted": True, "generation": 10, "sequence": batch["sequence"]}
+            events.append(args)
+            return {"accepted": True}
 
         client.request.side_effect = request
-        result = gestures.drag(client, 0, 0, 100, 100, pct=True, ms=3500)
+        with patch("atlas_sim.gestures.time.sleep"):
+            result = gestures.drag(client, 0, 0, 100, 100, pct=True, ms=3500)
         self.assertTrue(result["completed"])
-        self.assertEqual(len(batches), 3)
-        self.assertEqual(batches[-1]["events"][-1]["x"], 335)
-        self.assertEqual(batches[-1]["events"][-1]["y"], 479)
-        for batch in batches:
-            self.assertLessEqual(len(batch["events"]), 32)
-            self.assertLessEqual(batch["events"][-1]["timestampMs"], 1500)
-            self.assertFalse(batch["events"][-1]["down"])
+        self.assertEqual(events[0], {"x": 0, "y": 0, "down": True})
+        self.assertEqual(events[-1], {"x": 335, "y": 479, "down": False})
+        self.assertTrue(all(event["down"] for event in events[:-1]))
+        self.assertGreater(len({(event["x"], event["y"]) for event in events}), 10)
+        # A Runtime single-point down=True on an already held contact is a move.
+        states = [False, *(event["down"] for event in events)]
+        edges = [(a, b) for a, b in zip(states, states[1:]) if a != b]
+        self.assertEqual(edges, [(False, True), (True, False)])
+
+    def test_long_drag_releases_once_after_a_move_error(self):
+        client = MagicMock(geometry=(336, 480))
+        events = []
+
+        def request(cmd, args=None, timeout=None):
+            if cmd == "status":
+                return {"generation": 10, "hostProcessRunning": True}
+            events.append(args)
+            if len(events) == 2:
+                raise AtlasError("move_failed", "Move failed")
+            return {"accepted": True}
+
+        client.request.side_effect = request
+        with patch("atlas_sim.gestures.time.sleep"), self.assertRaisesRegex(AtlasError, "Move failed"):
+            gestures.drag(client, 0, 0, 300, 300, ms=3500)
+        self.assertEqual([event["down"] for event in events], [True, True, False])
 
     def test_long_press_releases_when_hold_interrupted(self):
         client = MagicMock(geometry=(192, 490))
@@ -180,9 +224,14 @@ class SnapshotParamsTests(unittest.TestCase):
             sim = Simulator(environment(Path(directory).resolve()))
             item = sim.registry.create("band", "profile")
             with patch("atlas_sim.env.Environment.call", return_value={"ok": True}) as call:
-                snapshots.snapshot(sim, "save", "band", "saved", force=True)
+                snapshots.snapshot(sim, "save", "band", "saved", force=True, timeout=360)
                 self.assertEqual(call.call_args.args, ("instance-snapshot-save", "--instance-id", item["uuid"],
                                                        "--name", "saved", "--force"))
+                self.assertGreater(call.call_args.kwargs["timeout"], 359)
+                snapshots.snapshot(sim, "restore", "band", "saved", timeout=420)
+                self.assertGreater(call.call_args.kwargs["timeout"], 419)
+                parsed = cli.parser().parse_args(["snapshot", "restore", "band", "name", "--timeout", "600"])
+                self.assertEqual(parsed.timeout, 600)
                 params.parameters(sim, "band", key="boot.skipOOBE", value=False)
                 self.assertEqual(json.loads(call.call_args.args[-1]), {"boot.skipOOBE": False})
 
@@ -237,6 +286,84 @@ class MatrixMcpTests(unittest.TestCase):
             up.assert_not_called()
             self.assertEqual(result["status"], "preflight_failed")
             self.assertTrue((root / "out/summary.json").exists())
+
+    def test_matrix_aliases_and_cold_storage_preflight_precede_worker_launch(self):
+        for argv in (["matrix", "run", "recipe.json", "-o", "out"], ["matrix", "recipe.json", "-o", "out"]):
+            parsed = cli.parser().parse_args(cli._global_options(argv))
+            self.assertEqual((parsed.command, parsed.action, parsed.recipe), ("matrix", "run", "recipe.json"))
+        with fixture() as directory:
+            root = Path(directory).resolve()
+            sim = Simulator(environment(root))
+            self.assertFalse(sim.env.library.exists())
+            rows = [{"model": model, "profile": "profile-" + model,
+                     "steps": [{"action": "tap", "x": 1, "y": 1}]} for model in matrix.GEOMETRY]
+            recipe = root / "recipe.json"
+            write_json(recipe, {"version": 1, "devices": rows})
+            catalog, storage, bundled = MagicMock(), MagicMock(), MagicMock()
+            catalog.FirmwareCatalog.return_value = catalog
+            catalog.imported_id.return_value = True
+
+            def resolve(profile):
+                model = profile.removeprefix("profile-")
+                width, height = matrix.GEOMETRY[model]
+                return {"profileID": profile, "item": {"model": f"miwear.watch.{model}", "width": width, "height": height},
+                        "recipe": {"model": f"miwear.watch.{model}"}, "assets": {"ap": {"path": "/tmp/direct-ap"}}}
+
+            catalog.resolve_generic.side_effect = resolve
+            bundled._manifest.return_value = {"manifest": {"entrypoints": {"qemu": "qemu"}},
+                                              "files": {"qemu": {"sha256": "x"}}}
+            storage.clonefile_supported.return_value = True
+            storage.checked_capabilities.return_value = {"nandPersistence": {"enabled": True}}
+            storage._firmware.return_value = MagicMock(images=[("data", 96), ("spare", 8), ("duplicate", 8)])
+            storage.erased_template.side_effect = lambda library, size: (library / ".storage/erased" / str(size)).touch()
+            modules = {"firmware_catalog": catalog, "instance_storage": storage,
+                       "bundled_runtime": bundled, "minative": MagicMock()}
+
+            def worker(_sim, config, row, output, run_id):
+                self.assertTrue((sim.env.library / "instances").is_dir())
+                self.assertEqual({p.name for p in (sim.env.library / ".storage/erased").iterdir()}, {"8", "96"})
+                return {"model": row["model"], "ok": True, "steps": [{"step": "mock", "ok": True}]}
+
+            with patch.object(sim, "firmware", return_value={"runtime": {"ready": True}}), \
+                 patch.object(Environment, "doctor", return_value={"checks": {"engine": True, "library": False}}), \
+                 patch.object(Environment, "module", side_effect=modules.__getitem__), \
+                 patch("atlas_sim.matrix._row", side_effect=worker) as workers:
+                result = matrix.run(sim, recipe, root / "out", jobs=5)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(workers.call_count, 5)
+            self.assertEqual(storage.erased_template.call_count, 2)
+
+    def test_runtime_and_mcp_ignore_custom_pythonpath_and_site_hooks(self):
+        with fixture() as directory:
+            root = Path(directory).resolve()
+            poison = root / "poison"
+            poison.mkdir()
+            (poison / "sitecustomize.py").write_text('print("site contamination")')
+            package = poison / "atlas_sim"
+            package.mkdir()
+            (package / "__init__.py").write_text('print("fake SDK")')
+            (poison / "runtime_origin.py").write_text('VALUE = "wrong"')
+            (root / "runtime_origin.py").write_text('VALUE = "adjacent"')
+            runtime = root / "runtime.py"
+            runtime.write_text(
+                "import json, pathlib, sys\n"
+                "sys.path.insert(0, str(pathlib.Path(__file__).parent))\n"
+                "from runtime_origin import VALUE\n"
+                "print(json.dumps(dict(origin=VALUE, isolated=sys.flags.isolated, "
+                "no_site=sys.flags.no_site, no_pyc=sys.dont_write_bytecode)))\n")
+            env = Environment(root, root, runtime, root / "registry", Path(sys.executable))
+            self.assertEqual(env.command("discover")[1:4], ["-I", "-S", "-B"])
+            with patch.dict(os.environ, {"PYTHONPATH": str(poison)}):
+                self.assertEqual(env.call("discover", bundled=False),
+                                 {"origin": "adjacent", "isolated": 1, "no_site": 1, "no_pyc": True})
+            command = Path(__file__).resolve().parents[1] / "bin/atlas-sim"
+            result = subprocess.run([str(command), "mcp"], input=json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n",
+                env={**os.environ, "PYTHONPATH": str(poison), "ATLAS_SIM_ENGINE": str(root)},
+                capture_output=True, text=True, timeout=10, check=True)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            self.assertIn("tools", json.loads(result.stdout)["result"])
 
     def test_mcp_framing_and_shared_failure(self):
         sim = MagicMock()

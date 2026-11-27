@@ -73,34 +73,107 @@ class Registry:
         with self.lock():
             return self._read()
 
+    @staticmethod
+    def _matches(data, tokens):
+        return [(table, key, row) for table in ("instances", "sessions")
+                for key, row in data[table].items()
+                if tokens.intersection(Registry._tokens(key, row))]
+
+    @staticmethod
+    def _tokens(key, row):
+        return {value for value in (key, row.get("alias"), row.get("uuid"), row.get("id"), row.get("instance_id"))
+                if isinstance(value, str) and value}
+
+    @staticmethod
+    def _check(candidates, *, ambiguous=False):
+        if candidates:
+            identities = [{"kind": table, "key": key, "alias": row.get("alias"),
+                           "session_id": row.get("id"), "instance_id": row.get("uuid") or row.get("instance_id")}
+                          for table, key, row in candidates]
+            raise AtlasError("ambiguous_identity" if ambiguous else "alias_exists",
+                             "Registry identifiers conflict", candidates=identities)
+
+    def _resolve(self, data, table, target):
+        if target is None and table == "sessions" and len(data[table]) == 1:
+            target = next(iter(data[table]))
+        matches = self._matches(data, {target}) if target is not None else []
+        chosen = [(key, row) for kind, key, row in matches if kind == table]
+        if not chosen:
+            code = "session_not_found" if table == "sessions" else "instance_not_found"
+            raise AtlasError(code, f"Select an unambiguous target; target={target!r}")
+        if len(chosen) != 1:
+            self._check(matches, ambiguous=True)
+        key, row = chosen[0]
+        instance = data["instances"].get(key)
+        session = data["sessions"].get(key)
+        allowed = {(table, key)}
+        tokens = self._tokens(key, row)
+        if (instance and session and isinstance(instance.get("uuid"), str)
+                and instance["uuid"] == session.get("instance_id")
+                and instance.get("alias") == session.get("alias") == key):
+            allowed = {("instances", key), ("sessions", key)}
+            tokens = self._tokens(key, instance) | self._tokens(key, session)
+        candidates = self._matches(data, tokens)
+        if any((kind, name) not in allowed for kind, name, _ in candidates):
+            self._check(candidates, ambiguous=True)
+        return row
+
     def create(self, name, profile):
         name = alias(name)
         instance = {"alias": name, "uuid": str(uuid.uuid4()), "profile": profile}
         with self.edit() as data:
-            if name in data["instances"] or name in data["sessions"]:
-                raise AtlasError("alias_exists", f"Alias is already in use: {name}")
+            self._check(self._matches(data, self._tokens(name, instance)))
             data["instances"][name] = instance
         return instance
 
     def instance(self, target):
-        for item in self.read()["instances"].values():
-            if target in (item["alias"], item["uuid"]):
-                return item
-        raise AtlasError("instance_not_found", f"Instance not found: {target}")
+        return self._resolve(self.read(), "instances", target)
 
     def session(self, target=None):
-        sessions = self.read()["sessions"]
-        if target is None and len(sessions) == 1:
-            return next(iter(sessions.values()))
-        for item in sessions.values():
-            if target is not None and target in (item["alias"], item.get("id"), item.get("instance_id")):
-                return item
-        raise AtlasError("session_not_found", f"Select a session with --session; target={target!r}")
+        return self._resolve(self.read(), "sessions", target)
+
+    def attach(self, item):
+        name = item["alias"]
+        with self.edit() as data:
+            self._check(self._matches(data, self._tokens(name, item)))
+            data["sessions"][name] = item
+
+    def claim_session(self, item):
+        """Reserve an alias before preparing resources, under the registry lock."""
+        name = item["alias"]
+        with self.edit() as data:
+            candidates = self._matches(data, self._tokens(name, item))
+            self._check([entry for entry in candidates if not self._instance_owner(entry, item)])
+            data["sessions"][name] = item
+
+    @staticmethod
+    def _instance_owner(entry, item):
+        table, key, row = entry
+        return (table == "instances" and key == item["alias"] == row.get("alias")
+                and isinstance(item.get("instance_id"), str) and item["instance_id"] == row.get("uuid"))
 
     def save_session(self, item):
+        name = item["alias"]
         with self.edit() as data:
-            data["sessions"][item["alias"]] = item
+            previous = data["sessions"].get(name)
+            if previous is not None:
+                self._resolve(data, "sessions", name)
+                if previous.get("session") != item.get("session") or previous.get("id") not in (None, item.get("id")):
+                    raise AtlasError("session_replaced", "Cannot overwrite a different session")
+            candidates = self._matches(data, self._tokens(name, item))
+            self._check([entry for entry in candidates if not self._instance_owner(entry, item)
+                         and entry[:2] != ("sessions", name)])
+            data["sessions"][name] = item
             if item.get("transaction_id"):
                 data["transactions"][item["transaction_id"]] = {
                     "phase": item["phase"], "instance_id": item["instance_id"],
-                    "session": item["session"], "receipt": item.get("commit_receipt")}
+                    "session": item["session"], "receipt": item.get("commit_receipt") or item.get("rollback_receipt")}
+
+    def remove_session(self, item, *, phase=None):
+        with self.edit() as data:
+            current = self._resolve(data, "sessions", item["alias"])
+            if (current.get("id"), current.get("session")) != (item.get("id"), item.get("session")):
+                raise AtlasError("session_replaced", "Cannot remove a different session")
+            del data["sessions"][item["alias"]]
+            if phase and item.get("transaction_id"):
+                data["transactions"][item["transaction_id"]].update(phase=phase)

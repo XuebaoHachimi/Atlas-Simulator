@@ -3,6 +3,7 @@ import hashlib
 import os
 import re
 import subprocess
+import struct
 
 from . import AtlasError, atomic_output, open_regular, path, write_json
 from . import logs, vision
@@ -47,12 +48,13 @@ def _registers(texts):
         for register, value in _REGISTER.findall(text or ""):
             register = {"R15": "PC", "R14": "LR"}.get(register.upper(), register.upper())
             fields[register] = {"valid": True, "value": f"0x{int(value, 16):08x}", "source": name}
-    for address, words in _SCB_WORDS.findall(texts.get("scb.txt") or ""):
+    scb = next((name for name in texts if name.endswith("scb.txt")), "scb.txt")
+    for address, words in _SCB_WORDS.findall(texts.get(scb) or ""):
         base = int(address, 16)
         for index, value in enumerate(words.lower().split()):
             register = _SCB_ADDRESS.get(base + index * 4)
             if register and not fields[register]["valid"]:
-                fields[register] = {"valid": True, "value": value, "source": "scb.txt"}
+                fields[register] = {"valid": True, "value": value, "source": scb}
     # BFAR is meaningful only if the Cortex-M CFSR BFARVALID bit is set.
     fields["BFAR"]["valid"] = bool(fields["BFAR"]["valid"] and fields["CFSR"]["valid"]
                                    and int(fields["CFSR"]["value"], 16) & (1 << 15))
@@ -117,6 +119,35 @@ def _symbols(env, elf, addresses):
     return result
 
 
+def _run_frame(env, client, fd):
+    """Read a stable final Q66FRAME from the pinned run, including fixed buffers."""
+    if fd is None:
+        raise AtlasError("run_root_unavailable", "Cannot verify the retained run directory")
+    reader = env.module("bridge")
+    for name in ("lcd-frame.raw", "frame.raw"):
+        try:
+            frame_fd = open_regular(name, fd, private=True)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(frame_fd, "rb", buffering=0):
+            header = os.pread(frame_fd, 32, 0)
+            if len(header) != 32:
+                raise AtlasError("invalid_frame", "Retained frame header is incomplete")
+            _, _, _, width, height, stride, fmt = struct.unpack("<8s6I", header)
+            channels = {1: 2, 2: 3}.get(fmt)
+            if ((width, height) != client.geometry or channels is None or stride != width * channels
+                    or os.fstat(frame_fd).st_size not in (32 + stride * height, 32 + 1024 * 1024 * channels)):
+                raise AtlasError("invalid_frame", "Retained frame does not match the approved geometry and buffer layout")
+            payload = os.pread(frame_fd, stride * height, 32)
+            if header != os.pread(frame_fd, 32, 0):
+                raise AtlasError("frame_not_ready", "Retained frame changed while reading")
+            try:
+                return reader.decode_frame(header, payload, client.geometry), name
+            except ValueError as error:
+                raise AtlasError(getattr(error, "code", "invalid_frame"), str(error)) from error
+    raise AtlasError("frame_missing", "Run directory contains no retained framebuffer")
+
+
 def crash_report(env, client, state, destination, *, elf=None):
     destination = path(destination)
     if destination.resolve().is_relative_to(client.root.parent if client.expected_pid is not None else client.root):
@@ -129,15 +160,28 @@ def crash_report(env, client, state, destination, *, elf=None):
             report["frame"] = {"missing": False, **vision.capture(env, client, destination / "frame.png", mask=True)}
         except AtlasError as error:
             report["frame"] = {"missing": True, "reason": error.code}
-    else:
-        report["frame"] = {"missing": True, "reason": "session_not_running"}
-    texts = {}
+    texts = {"fault": {}, "exit": {}}
     report["diagnostics"] = {}
     with logs.run_directory(client, state) as (_, fd, source):
-        for name in ("registers.txt", "scb.txt"):
-            texts[name], report["diagnostics"][name] = _read_diagnostic(fd, name, destination / name)
+        if state.get("hostProcessRunning") is not True:
+            try:
+                frame, filename = _run_frame(env, client, fd)
+                report["frame"] = {"missing": False, "source": filename,
+                                   "path": vision.save_capture(frame, destination / "frame.png", mask=True),
+                                   **vision.metrics(frame)}
+            except (AtlasError, OSError) as error:
+                report["frame"] = {"missing": True, "reason": getattr(error, "code", "unsafe_frame")}
+        for moment, prefix in (("fault", "fault-"), ("exit", "")):
+            for suffix in ("registers.txt", "scb.txt"):
+                name = prefix + suffix
+                text, evidence = _read_diagnostic(fd, name, destination / name)
+                texts[moment][name] = text
+                report["diagnostics"][name] = {"moment": moment, **evidence}
     report["diagnostic_source"] = source
-    report["registers"] = _registers(texts)
+    report["fault_registers"] = _registers(texts["fault"])
+    report["exit_registers"] = _registers(texts["exit"])
+    report["registers"] = {name: report["fault_registers"][name] if report["fault_registers"][name]["valid"]
+                           else report["exit_registers"][name] for name in REGISTERS}
     archived_dir = destination / "logs"
     archived = logs.export(client, state, archived_dir)
     report["logs"] = archived
@@ -145,10 +189,11 @@ def crash_report(env, client, state, destination, *, elf=None):
     report["lua"] = lua
     addresses = [value["value"] for register, value in report["registers"].items()
                  if register in {"PC", "LR"} and value["valid"]]
-    for text in texts.values():
-        for line in (text or "").splitlines():
-            if re.search(r"stack|backtrace", line, re.I):
-                stack.extend(_STACK.findall(line))
+    for snapshots in texts.values():
+        for text in snapshots.values():
+            for line in (text or "").splitlines():
+                if re.search(r"stack|backtrace", line, re.I):
+                    stack.extend(_STACK.findall(line))
     addresses = list(dict.fromkeys(addresses + stack))[:128]
     report["symbolization"] = _symbols(env, elf, addresses)
     write_json(destination / "manifest.json", report)
