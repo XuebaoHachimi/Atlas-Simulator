@@ -361,8 +361,13 @@ class Simulator:
         if item["phase"] == "preparing" and not item.get("transaction_id"):
             raise AtlasError("unsafe_release", "Unfinished preparation has unverified files or storage; retaining the container")
         protected = Path(item.get("container") or item["session"])
+        unstarted = self._known_unstarted(item) or item.get("never_started")
+        if unstarted and tail_frame is None and not item.get("tail_frame"):
+            item.pop("tail_frame_requested", None)
         requested_frame = tail_frame or item.get("tail_frame_requested")
         if requested_frame:
+            if unstarted:
+                raise AtlasError("tail_frame_unavailable", "No run generation exists to capture a final frame")
             frame_target = logs.destination_path(requested_frame)
             if path_contains(protected, frame_target):
                 raise AtlasError("invalid_output", "Write the tail frame outside the owned session container", exit_code=2)

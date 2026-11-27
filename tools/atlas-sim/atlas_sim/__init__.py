@@ -9,6 +9,7 @@ import sys
 import tempfile
 from threading import Thread
 import time
+import unicodedata
 
 __version__ = "0.1.0"
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -81,8 +82,11 @@ def path_contains(directory, target):
             if not os.path.samestat(info, target_info):
                 continue
             prefix = remainder[:len(suffix)]
-            if prefix == suffix or (_case_insensitive(anchor)
-                    and tuple(part.casefold() for part in prefix) == tuple(part.casefold() for part in suffix)):
+            insensitive = _case_insensitive(anchor)
+            def _norm(part):
+                text = unicodedata.normalize("NFD", part) if sys.platform == "darwin" else part
+                return text.casefold() if insensitive else text
+            if prefix == suffix or tuple(_norm(part) for part in prefix) == tuple(_norm(part) for part in suffix):
                 return True
     return False
 
