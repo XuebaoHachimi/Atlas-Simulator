@@ -50,13 +50,13 @@ nonisolated final class SimulatorInstanceRecordStore: @unchecked Sendable {
     private static let filename = "instances.json"
     private static let lockname = ".instances.lock"
     private struct Document: Codable { let version: Int; let records: [SimulatorInstanceRecord] }
-    private struct Identity: Equatable {
+    fileprivate struct Identity: Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
         init(_ info: stat) { device = info.st_dev; inode = info.st_ino }
     }
-    private struct Stamp: Equatable {
-        let identity: Identity
+    struct Stamp: Equatable, Sendable {
+        fileprivate let identity: Identity
         let size: off_t
         let mode: mode_t
         let uid: uid_t
@@ -71,32 +71,73 @@ nonisolated final class SimulatorInstanceRecordStore: @unchecked Sendable {
             changedSeconds = info.st_ctimespec.tv_sec; changedNanoseconds = info.st_ctimespec.tv_nsec
         }
     }
+    enum DocumentStamp: Equatable, Sendable {
+        case missing
+        case present(Stamp)
+
+        fileprivate init(_ stamp: Stamp?) { self = stamp.map(Self.present) ?? .missing }
+    }
     private struct Existing { let stamp: Stamp; let records: [SimulatorInstanceRecord] }
 
     init(rootURL: URL = SimulatorInstanceRecordStore.defaultRootURL) { self.rootURL = rootURL }
 
     func load() throws -> [SimulatorInstanceRecord] {
+        try loadStamped().records
+    }
+
+    func loadStamped() throws -> (records: [SimulatorInstanceRecord], stamp: DocumentStamp) {
         lock.lock(); defer { lock.unlock() }
         let root = try openRoot(); defer { Darwin.close(root) }
         let diskLock = try acquireLock(root); defer { Darwin.close(diskLock) }
-        let result = try readExisting(root)?.records ?? []
+        let existing = try readExisting(root)
         try checkRoot(root)
-        return result
+        return (existing?.records ?? [], DocumentStamp(existing?.stamp))
+    }
+
+    /// Probe without creating files or repairing permissions. An atomic
+    /// replacement after this probe is picked up by the next probe or load.
+    func currentStamp() -> DocumentStamp? {
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        let root = Darwin.open(rootURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard root >= 0 else { return nil }
+        defer { Darwin.close(root) }
+        var info = stat()
+        guard fstat(root, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0,
+              rootIdentity == nil || rootIdentity == Identity(info) else { return nil }
+        let diskLock = openat(root, Self.lockname, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if diskLock >= 0 {
+            guard fstat(diskLock, &info) == 0, (try? Self.checkFile(info, allowRestoredMode: true)) != nil,
+                  flock(diskLock, LOCK_SH | LOCK_NB) == 0 else { Darwin.close(diskLock); return nil }
+        } else if errno != ENOENT { return nil }
+        defer { if diskLock >= 0 { Darwin.close(diskLock) } }
+        do { return DocumentStamp(try Self.fileStamp(root, name: Self.filename, repair: false)) }
+        catch { return nil }
     }
 
     func save(_ records: [SimulatorInstanceRecord]) throws {
+        try mutate { $0 = records }
+    }
+
+    func mutate<T>(_ transform: (inout [SimulatorInstanceRecord]) throws -> T) throws -> T {
+        lock.lock(); defer { lock.unlock() }
+        let root = try openRoot(); defer { Darwin.close(root) }
+        let diskLock = try acquireLock(root); defer { Darwin.close(diskLock) }
+        let previous = try readExisting(root)
+        var records = previous?.records ?? []
+        let result = try transform(&records)
         try Self.validate(records)
+        if records == previous?.records { return result }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         // Codable's reference-date seconds preserve Date precision on round trip.
         let data = try encoder.encode(Document(version: 1, records: records))
         guard data.count <= Self.maximumFileBytes else { throw SimulatorInstanceStoreError.invalid("文件超过 128 KiB") }
-        lock.lock(); defer { lock.unlock() }
-        let root = try openRoot(); defer { Darwin.close(root) }
-        let diskLock = try acquireLock(root); defer { Darwin.close(diskLock) }
-        // Decode/validate the previous document before any replacement. A failed
-        // load must not turn into an implicit reset on the caller's next save.
-        let previous = try readExisting(root)
+        try write(data, root: root, previous: previous)
+        return result
+    }
+
+    private func write(_ data: Data, root: Int32, previous: Existing?) throws {
         let temporary = ".instances-" + UUID().uuidString.lowercased() + ".tmp"
         let fd = openat(root, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Self.io("创建临时文件") }
@@ -158,6 +199,12 @@ nonisolated final class SimulatorInstanceRecordStore: @unchecked Sendable {
                 guard try identity.validated(model: record.model) == identity else {
                     throw SimulatorInstanceStoreError.invalid("虚拟身份格式未规范化")
                 }
+            }
+            if let port = record.esp32Port {
+                guard (1...512).contains(port.utf8.count),
+                      !port.unicodeScalars.contains(where: {
+                          CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format
+                      }) else { throw SimulatorInstanceStoreError.invalid("ESP32 端口须为 1–512 字节且不含控制符") }
             }
             guard record.createdAt.timeIntervalSince1970.isFinite,
                   (0...253_402_300_799).contains(record.createdAt.timeIntervalSince1970) else {
@@ -276,7 +323,8 @@ nonisolated final class SimulatorInstanceRecordStore: @unchecked Sendable {
                   Set(object.keys) == ["version", "records"], let rows = object["records"] as? [[String: Any]],
                   rows.count <= Self.maximumRecords, rows.allSatisfy({ row in
                       Set(row.keys).isSuperset(of: ["id", "name", "model", "createdAt"])
-                        && Set(row.keys).isSubset(of: ["id", "name", "model", "selectedProfileID", "createdAt", "virtualIdentity", "skipOOBE"])
+                        && Set(row.keys).isSubset(of: ["id", "name", "model", "selectedProfileID", "createdAt", "virtualIdentity",
+                                                     "skipOOBE", "bluetoothMode", "esp32Port"])
                   }) else { throw SimulatorInstanceStoreError.invalid("文档字段不匹配") }
             document = try JSONDecoder().decode(Document.self, from: data)
         } catch { throw SimulatorInstanceStoreError.invalid("现有记录无法完整解析；已保留原文件") }
@@ -285,7 +333,7 @@ nonisolated final class SimulatorInstanceRecordStore: @unchecked Sendable {
         return Existing(stamp: before, records: document.records)
     }
 
-    private static func fileStamp(_ root: Int32, name: String) throws -> Stamp? {
+    private static func fileStamp(_ root: Int32, name: String, repair: Bool = true) throws -> Stamp? {
         var info = stat()
         guard fstatat(root, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
             if errno == ENOENT { return nil }
@@ -293,7 +341,7 @@ nonisolated final class SimulatorInstanceRecordStore: @unchecked Sendable {
         }
         // The document may have been restored with a wider mode; narrow it back
         // rather than refusing to read the user's own instance list.
-        if info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
+        if repair, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
            info.st_mode & 0o022 == 0, info.st_mode & 0o7777 != 0o600 {
             let fd = openat(root, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             if fd >= 0 {
@@ -302,12 +350,13 @@ nonisolated final class SimulatorInstanceRecordStore: @unchecked Sendable {
                 guard fstatat(root, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw io("检查文件") }
             }
         }
-        try checkFile(info)
+        try checkFile(info, allowRestoredMode: !repair)
         return Stamp(info)
     }
 
-    private static func checkFile(_ info: stat) throws {
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o600,
+    private static func checkFile(_ info: stat, allowRestoredMode: Bool = false) throws {
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              allowRestoredMode ? info.st_mode & 0o022 == 0 : info.st_mode & 0o7777 == 0o600,
               info.st_nlink == 1, info.st_size >= 0, info.st_size <= maximumFileBytes else {
             throw SimulatorInstanceStoreError.unsafe("文件必须为当前用户的 0600 单链接常规文件，且不超过 128 KiB")
         }

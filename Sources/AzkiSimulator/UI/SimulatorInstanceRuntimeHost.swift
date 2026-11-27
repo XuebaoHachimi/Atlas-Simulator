@@ -7,7 +7,8 @@ import SwiftUI
 
     private var session: SimulatorSessionModel { instance.runtime.runtimeSession }
     private var guestAvailable: Bool {
-        session.isRunning && session.status?["guestConnectSupported"] != .bool(false)
+        !instance.runtime.isBorrowedExternalSession && session.isRunning
+            && session.status?["guestConnectSupported"] != .bool(false)
     }
     private var guestContext: String { "\(session.manifest?.id.uuidString ?? "none")/\(guestAvailable)" }
 
@@ -32,7 +33,9 @@ import SwiftUI
                     instance.logStream.stop()
                 }
             }
-            .onChange(of: instance.runtime.selectedProfileID) { _, _ in library.persistSelection(instance) }
+            // Selection persistence is driven by an explicit runtime edit.
+            // SwiftUI may deliver onChange after the disk snapshot was applied.
+            .onChange(of: instance.retainsRuntime) { _, _ in library.runtimeStateChanged() }
             .onChange(of: session.isRunning) { _, running in
                 if !running { instance.bluetooth.stop() }
             }

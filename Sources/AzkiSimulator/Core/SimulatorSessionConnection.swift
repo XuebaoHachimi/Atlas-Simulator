@@ -9,11 +9,12 @@ nonisolated fileprivate final class SimulatorSelectedDirectory: @unchecked Senda
     let bookmark: Data?
     private let scoped: Bool
 
-    init(_ url: URL) throws {
+    init(_ url: URL, userSelected: Bool) throws {
         guard url.isFileURL else { throw SimulatorError.invalidSession("请选择本机会话文件夹") }
         self.url = url
-        scoped = url.startAccessingSecurityScopedResource()
-        bookmark = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        scoped = userSelected && url.startAccessingSecurityScopedResource()
+        bookmark = userSelected
+            ? try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) : nil
     }
 
     deinit { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -28,13 +29,14 @@ actor SimulatorSessionConnection {
     private let rootPath: String
     private let rootDevice: dev_t
     private let rootInode: ino_t
+    private let borrowed: Bool
     private var activeInput: SimulatorInputEvent?
     private var closed = false
 
-    init(directoryURL: URL) throws {
-        let grant = try SimulatorSelectedDirectory(directoryURL)
+    init(directoryURL: URL, borrowed: Bool = false) throws {
+        let grant = try SimulatorSelectedDirectory(directoryURL, userSelected: !borrowed)
         let root = directoryURL.path
-        let fd = Darwin.open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(root, O_RDONLY | O_DIRECTORY | (borrowed ? O_NOFOLLOW_ANY : O_NOFOLLOW) | O_CLOEXEC)
         guard fd >= 0 else { throw SimulatorError.unsafeFile("无法打开会话文件夹，或目录为符号链接") }
         do {
             var metadata = stat()
@@ -48,6 +50,7 @@ actor SimulatorSessionConnection {
             rootPath = root
             rootDevice = metadata.st_dev
             rootInode = metadata.st_ino
+            self.borrowed = borrowed
         } catch {
             Darwin.close(fd)
             throw error
@@ -109,7 +112,8 @@ actor SimulatorSessionConnection {
         return try SimulatorFrame.decode(bytes, expectedSize: CGSize(width: manifest.width, height: manifest.height))
     }
 
-    func command(_ command: String, arguments: [String: SimulatorJSON] = [:]) throws -> SimulatorJSON {
+    func command(_ command: String, arguments: [String: SimulatorJSON] = [:],
+                 timeoutSeconds: TimeInterval? = nil) throws -> SimulatorJSON {
         guard !closed else { throw SimulatorError.disconnected }
         let permitted = ["status", "start", "stop", "input", "device-button", "screenshot", "logs", "inspect-package", "stage-package", "pmu-adc-get", "pmu-adc-set",
                          "guest-status", "guest-connect", "guest-install", "guest-operation", "guest-inventory", "guest-select", "guest-uninstall",
@@ -117,12 +121,16 @@ actor SimulatorSessionConnection {
         guard permitted.contains(command) || SimulatorLiveCommands.all.contains(command) else {
             throw SimulatorError.remote("不受支持的会话命令")
         }
+        guard !borrowed || ["status", "logs", "screenshot", "input", "device-button"].contains(command) else {
+            throw SimulatorError.remote("CLI 借用视图只允许查看画面、操作设备按键与触控、读取日志及截图")
+        }
         if command == "stop" { releaseInput() }
-        return try exchange(command, arguments: arguments)
+        return try exchange(command, arguments: arguments, timeoutSeconds: timeoutSeconds)
     }
 
     func installGuestPackage(_ source: URL, expectedSessionID: String, expectedGeneration: Int) throws -> SimulatorJSON {
         guard !closed else { throw SimulatorError.disconnected }
+        guard !borrowed else { throw SimulatorError.remote("CLI 借用视图不能安装应用") }
         let root = URL(fileURLWithPath: rootPath, isDirectory: true)
         let metadata = try StandaloneSandboxFiles.directory(root, privateOnly: true)
         guard metadata.st_dev == rootDevice, metadata.st_ino == rootInode else {
@@ -166,15 +174,27 @@ actor SimulatorSessionConnection {
         activeInput = nil
     }
 
-    private func exchange(_ command: String, arguments: [String: SimulatorJSON]) throws -> SimulatorJSON {
+    private func exchange(_ command: String, arguments: [String: SimulatorJSON],
+                          timeoutSeconds: TimeInterval? = nil) throws -> SimulatorJSON {
         let timeout = ConnectionSettings.readTimeoutSeconds()
-        let deadline = ProcessInfo.processInfo.systemUptime + Double(timeout)
+        let deadline = ProcessInfo.processInfo.systemUptime + (timeoutSeconds ?? Double(timeout))
         var arguments = arguments
         if command.hasPrefix("guest-") {
             arguments["connectionTimeoutSeconds"] = .number(Double(timeout))
         }
         try validateSocketLocation()
-        let path = rootPath + "/" + manifest.socket
+        let socketFD: Int32
+        do { socketFD = try Self.connectPeer(rootPath + "/" + manifest.socket, deadline: deadline) }
+        catch SimulatorError.disconnected { try validateSocketLocation(); throw SimulatorError.disconnected }
+        defer { Darwin.close(socketFD) }
+        try validateSocketLocation()
+        var request = try JSONEncoder().encode(SimulatorBridgeRequest(id: manifest.id, command: command, arguments: arguments))
+        guard request.count < 65_536 else { throw SimulatorError.transport("请求超出限制") }
+        request.append(10)
+        return try Self.exchangeRequest(request, command: command, socketFD: socketFD, deadline: deadline)
+    }
+
+    nonisolated static func connectPeer(_ path: String, deadline: TimeInterval) throws -> Int32 {
         let pathBytes = Array(path.utf8) + [0]
         var address = sockaddr_un()
         guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
@@ -185,7 +205,8 @@ actor SimulatorSessionConnection {
         withUnsafeMutableBytes(of: &address.sun_path) { target in target.copyBytes(from: pathBytes) }
         let socketFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard socketFD >= 0 else { throw SimulatorError.transport("无法创建本机 socket") }
-        defer { Darwin.close(socketFD) }
+        var connected = false
+        defer { if !connected { Darwin.close(socketFD) } }
         guard fcntl(socketFD, F_SETFD, FD_CLOEXEC) == 0,
               fcntl(socketFD, F_SETFL, O_NONBLOCK) == 0 else {
             throw SimulatorError.transport("无法设置非阻塞 socket")
@@ -200,24 +221,21 @@ actor SimulatorSessionConnection {
         if result != 0 {
             let code = errno
             guard code == EINPROGRESS || code == EWOULDBLOCK || code == EINTR else {
-                throw try connectionError(code)
+                throw Self.connectionError(code)
             }
             try Self.waitForSocket(socketFD, events: Int16(POLLOUT), deadline: deadline)
             var socketError: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)
             guard getsockopt(socketFD, SOL_SOCKET, SO_ERROR, &socketError, &length) == 0, socketError == 0 else {
-                throw try connectionError(socketError == 0 ? errno : socketError)
+                throw Self.connectionError(socketError == 0 ? errno : socketError)
             }
         }
         var peerUID: uid_t = 0, peerGID: gid_t = 0
         guard getpeereid(socketFD, &peerUID, &peerGID) == 0, peerUID == getuid() else {
             throw SimulatorError.transport("socket 对端不属于当前用户")
         }
-        try validateSocketLocation()
-        var request = try JSONEncoder().encode(SimulatorBridgeRequest(id: manifest.id, command: command, arguments: arguments))
-        guard request.count < 65_536 else { throw SimulatorError.transport("请求超出限制") }
-        request.append(10)
-        return try Self.exchangeRequest(request, command: command, socketFD: socketFD, deadline: deadline)
+        connected = true
+        return socketFD
     }
 
     private nonisolated static func exchangeRequest(_ request: Data, command: String,
@@ -294,17 +312,13 @@ actor SimulatorSessionConnection {
             throw SimulatorError.unsafeFile("无法重新核验会话控制通道")
         }
         guard socketMetadata.st_mode & S_IFMT == S_IFSOCK, socketMetadata.st_uid == getuid(),
-              socketMetadata.st_mode & 0o077 == 0 else {
+              (borrowed ? socketMetadata.st_mode & 0o7777 == 0o600 : socketMetadata.st_mode & 0o077 == 0) else {
             throw SimulatorError.unsafeFile("控制通道必须是会话根目录内、仅当前用户可访问的 Unix socket")
         }
     }
 
-    private func connectionError(_ code: Int32) throws -> SimulatorError {
-        if code == ENOENT || code == ECONNREFUSED {
-            // Do not hide an unsafe replacement racing the pre-connect check.
-            try validateSocketLocation()
-            return .disconnected
-        }
+    private nonisolated static func connectionError(_ code: Int32) -> SimulatorError {
+        if code == ENOENT || code == ECONNREFUSED { return .disconnected }
         return .transport(String(cString: strerror(code)))
     }
 

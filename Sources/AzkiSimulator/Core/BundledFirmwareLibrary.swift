@@ -248,6 +248,7 @@ nonisolated struct FirmwareDiagnostic: Decodable, Sendable {
 
 nonisolated struct BundledPreparedSession: Sendable {
     let root: URL
+    let id: UUID
     let profileID: String
     let identityDigest: String
     let runLimitSeconds: Int
@@ -283,7 +284,7 @@ nonisolated struct BundledPreparedSession: Sendable {
         guard failed.isEmpty else {
             throw SimulatorError.invalidSession("准备结果与所选型号、会话目录或运行身份不一致（" + failed.joined(separator: ", ") + "）")
         }
-        return Self(root: expected, profileID: profileID, identityDigest: value.identityDigest,
+        return Self(root: expected, id: UUID(uuidString: value.id)!, profileID: profileID, identityDigest: value.identityDigest,
                     runLimitSeconds: value.maxRuntimeSeconds, summary: value.summary,
                     executionApproved: value.executionApproved, instanceStorage: value.instanceStorage)
     }

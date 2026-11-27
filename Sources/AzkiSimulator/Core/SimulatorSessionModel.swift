@@ -96,13 +96,7 @@ final class SimulatorSessionModel {
                     guard self.generation == token, !Task.isCancelled else {
                         await reader.close(); await candidate.close(); return
                     }
-                    self.connection = candidate
-                    self.frameReader = reader
-                    self.manifest = candidate.manifest
-                    self.status = current
-                    self.isConnecting = false
-                    self.beginPolling(reader, token: token)
-                    self.beginStatusPolling(candidate, token: token)
+                    self.adopt(candidate, reader: reader, status: current)
                 } catch {
                     await candidate.close()
                     throw error
@@ -113,6 +107,28 @@ final class SimulatorSessionModel {
                 self.handleConnectionFailure(error)
             }
         }
+    }
+
+    func attachVerified(_ candidate: SimulatorSessionConnection, status: SimulatorJSON) async throws {
+        guard !isAttached, !isConnecting else { throw SimulatorError.invalidSession("已有会话连接") }
+        let token = generation
+        let reader = try await candidate.makeFrameReader()
+        guard token == generation, !Task.isCancelled, !isAttached, !isConnecting else {
+            await reader.close()
+            throw CancellationError()
+        }
+        errorMessage = nil
+        adopt(candidate, reader: reader, status: status)
+    }
+
+    private func adopt(_ candidate: SimulatorSessionConnection, reader: SimulatorFrameReader, status: SimulatorJSON?) {
+        connection = candidate
+        frameReader = reader
+        manifest = candidate.manifest
+        self.status = status
+        isConnecting = false
+        beginPolling(reader, token: generation)
+        beginStatusPolling(candidate, token: generation)
     }
 
     /// Detach only releases the UI's resources/contact. It never kills a guest

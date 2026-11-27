@@ -78,10 +78,27 @@ final class StandaloneRuntimeModel {
     private(set) var importDiagnosticError: String?
     let modelConstraint: String?
     let instanceID: UUID?
+    let firmwareRoot: URL
     private(set) var instanceStorageMessage = "用户数据盘尚未启用"
     @ObservationIgnored private var storageSession: URL?
     @ObservationIgnored private var ownedSessionRoot: URL?
     @ObservationIgnored private var finalizingSession: Task<Bool, Never>?
+    private var instanceOwner: SimulatorInstanceOccupancy.Owner?
+    var hasInstanceReservation: Bool { instanceOwner != nil }
+    var occupancy: SimulatorInstanceOccupancy? { instanceID.map { SimulatorInstanceOccupancy(library: firmwareRoot, instanceID: $0) } }
+    private(set) var isBorrowedExternalSession = false
+    var isInstanceRecordRemoved = false
+    @ObservationIgnored var onIdle: (() -> Void)?
+    var canBorrowExternalSession: Bool {
+        !isInstanceRecordRemoved && !isBorrowedExternalSession && !isBusy && !isServing
+            && !runtimeSession.isAttached && !runtimeSession.isConnecting
+            && helper == nil && ownedSessionRoot == nil && storageSession == nil && instanceOwner == nil
+    }
+    var ownedAttachCommand: String? {
+        guard isServing, runtimeSession.isRunning, let root = ownedSessionRoot, let sessionURL,
+              sessionURL.deletingLastPathComponent().path == root.path else { return nil }
+        return "atlas-sim attach '" + sessionURL.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
     /// Bumped whenever this instance's runtime caches are reset. Views clear
     /// their own per-instance caches (debug text, guest inventory, drafts) on it.
     private(set) var resetEpoch = 0
@@ -96,7 +113,17 @@ final class StandaloneRuntimeModel {
         bundledPrepared = nil
         prepared = nil
         selectedSummary = "尚未准备所选固件"
+        if !applyingDiskSelection { onUserProfileSelection?() }
     } }
+    @ObservationIgnored var onUserProfileSelection: (() -> Void)?
+    @ObservationIgnored private var applyingDiskSelection = false
+
+    func applyDiskProfileSelection(_ profileID: String?) {
+        guard selectedProfileID != profileID else { return }
+        applyingDiskSelection = true
+        defer { applyingDiskSelection = false }
+        selectedProfileID = profileID
+    }
     @ObservationIgnored private var prepared: StandalonePreparedSession?
     @ObservationIgnored private var bundledPrepared: BundledPreparedSession?
     @ObservationIgnored private let firmwareService: BundledFirmwareService
@@ -115,11 +142,13 @@ final class StandaloneRuntimeModel {
     init(ownedHelper: Process? = nil, helperOutput: FileHandle? = nil, helperIsStarting: Bool = false,
          firmwareService: BundledFirmwareService = BundledFirmwareService(),
          maximumRuntimeSeconds: Int = StandaloneRunLimits.unlimited,
-         modelConstraint: String? = nil, instanceID: UUID? = nil, ownedStorageSession: URL? = nil) {
+         modelConstraint: String? = nil, instanceID: UUID? = nil, ownedStorageSession: URL? = nil,
+         firmwareRoot: URL = SimulatorDataLocations.firmwareRoot) {
         precondition(StandaloneRunLimits.isValid(maximumRuntimeSeconds))
         self.maximumRuntimeSeconds = maximumRuntimeSeconds
         self.modelConstraint = modelConstraint
         self.instanceID = instanceID
+        self.firmwareRoot = firmwareRoot
         self.storageSession = ownedStorageSession
         if let instanceID, let saved = UserDefaults.standard.dictionary(forKey: "AzkiDebugger." + instanceID.uuidString.lowercased()) {
             debuggerEnabled = saved["enabled"] as? Bool ?? false
@@ -151,7 +180,7 @@ final class StandaloneRuntimeModel {
     /// external session: detach and select. Running (owned core): stop
     /// (committing the data disk), select, then cold-boot.
     func switchFirmware(to profileID: String) async {
-        guard profileID != selectedProfileID,
+        guard !isBorrowedExternalSession, !isInstanceRecordRemoved, profileID != selectedProfileID,
               selectableFirmwareItems.contains(where: { $0.id == profileID }) else { return }
         if !isServing {
             if runtimeSession.isAttached { runtimeSession.detach() }
@@ -183,7 +212,7 @@ final class StandaloneRuntimeModel {
     /// Host-initiated cold restart, e.g. to apply firmware settings now.
     /// If the device is currently stopped, boots the selected (or first ready) firmware directly.
     func coldRestart() async {
-        guard !isStopping else { return }
+        guard !isStopping, !isBorrowedExternalSession, !isInstanceRecordRemoved else { return }
         if isServing {
             guard await stop() else { return }
             await continueAfterGuestPower("guest_reboot")
@@ -196,6 +225,7 @@ final class StandaloneRuntimeModel {
     }
 
     private func continueAfterGuestPower(_ reason: String) async {
+        guard !isInstanceRecordRemoved else { return }
         guard reason == "guest_reboot" else {
             statusMessage = "设备已由固件关机；点击运行可重新开机"
             return
@@ -256,8 +286,12 @@ final class StandaloneRuntimeModel {
         }
     }
 
-    var canStartPrepared: Bool { (prepared != nil || bundledPrepared != nil) && !isBusy && !isServing && !runtimeSession.isAttached }
-    var canPrepare: Bool { qemuURL != nil && firmwareURL != nil && resourceURL != nil && !isBusy && !isServing && !runtimeSession.isAttached }
+    private var canPrepareOrStart: Bool {
+        !isInstanceRecordRemoved && !isBorrowedExternalSession && !isBusy && !isServing
+            && !runtimeSession.isAttached && !runtimeSession.isConnecting
+    }
+    var canStartPrepared: Bool { canPrepareOrStart && (prepared != nil || bundledPrepared != nil) }
+    var canPrepare: Bool { canPrepareOrStart && qemuURL != nil && firmwareURL != nil && resourceURL != nil }
     var preparedRunLimitSeconds: Int {
         StandaloneRunLimits.effective(bundledPrepared?.runLimitSeconds ?? StandaloneRunLimits.unlimited, maximumRuntimeSeconds)
     }
@@ -286,9 +320,8 @@ final class StandaloneRuntimeModel {
         firmwareItems.filter { modelConstraint == nil || $0.model == modelConstraint }
     }
     var canRunSelectedFirmware: Bool {
-        libraryRuntimeReady && selectedFirmware?.availability.ready == true
+        canPrepareOrStart && libraryRuntimeReady && selectedFirmware?.availability.ready == true
             && (modelConstraint == nil || selectedFirmware?.model == modelConstraint)
-            && !isBusy && !isServing && !runtimeSession.isAttached
     }
 
     func loadCatalog() async {
@@ -488,12 +521,17 @@ final class StandaloneRuntimeModel {
                     + "\n可再次点击运行重试；或使用「重置实例」放弃这次未提交的数据（保留上一快照）。"
                 return false
             }
-            // Repair interrupted on-disk state before preparing (non-fatal).
-            await resetInstanceOnDisk()
             guard token == revision, profileID == selectedProfileID else { return false }
             let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
                 .appendingPathComponent("azki-b-" + UUID().uuidString.lowercased().prefix(12), isDirectory: true)
+            instanceOwner = try occupancy?.reserve(session: root.appendingPathComponent("session", isDirectory: true))
             ownedSessionRoot = root
+            // Repair only after claiming the instance, before the storage helper opens its own lock.
+            await resetInstanceOnDisk()
+            guard token == revision, profileID == selectedProfileID else {
+                await finishAndReleaseSession()
+                return false
+            }
             var arguments = ["prepare-bundled", "--profile-id", profileID, "--session-root", root.path]
             if let instanceID { arguments += ["--instance-id", instanceID.uuidString.lowercased()] }
             if bluetoothMode == .virtual, modelConstraint != "miwear.watch.o62m",
@@ -521,6 +559,7 @@ final class StandaloneRuntimeModel {
             if receipt.instanceStorage?["available"]?.bool == true {
                 storageSession = receipt.root
             }
+            if let occupancy, let instanceOwner { self.instanceOwner = try occupancy.refresh(instanceOwner, sessionID: receipt.id) }
             guard token == revision, profileID == selectedProfileID else {
                 if await esp32Bridge.stop() { await finishAndReleaseSession() }
                 return false
@@ -567,6 +606,7 @@ final class StandaloneRuntimeModel {
     }
 
     func saveFirmwareSettings(_ settings: InstanceFirmwareSettings) async throws -> InstanceFirmwareSettingsReceipt {
+        guard !isBorrowedExternalSession else { throw SimulatorError.invalidSession("请先断开 CLI 视图") }
         guard let instanceID else { throw SimulatorError.invalidSession("固件设置只适用于设备实例") }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -645,7 +685,7 @@ final class StandaloneRuntimeModel {
         importFailureMessage = nil
         importDiagnostic = nil
         importDiagnosticError = nil
-        runtimeSession.detach()
+        detach()
         runtimeSession.errorMessage = nil
         resetEpoch &+= 1
     }
@@ -678,7 +718,10 @@ final class StandaloneRuntimeModel {
         while isBusy, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(100)) }
         if !isBusy, !isServing, !runtimeSession.isAttached {
             operationCount += 1
-            await resetInstanceOnDisk()
+            if let occupancy, let reservation = try? occupancy.reserve(session: nil) {
+                await resetInstanceOnDisk()
+                try? occupancy.release(reservation)
+            }
             operationCount -= 1
         }
         // A catalog load skipped while the reset held this instance busy.
@@ -690,6 +733,7 @@ final class StandaloneRuntimeModel {
     /// and let the helper repair the instance folder. Saved snapshots,
     /// firmware settings and imported firmware are kept.
     @discardableResult func resetInstance() async -> Bool {
+        guard !isBorrowedExternalSession, !isInstanceRecordRemoved else { return false }
         operationCount += 1
         defer { operationCount -= 1 }
         let finished = await stop()
@@ -698,6 +742,10 @@ final class StandaloneRuntimeModel {
             return false
         }
         clearRuntimeCaches()
+        if let occupancy, instanceOwner == nil {
+            do { instanceOwner = try occupancy.reserve(session: nil, recoveringAppStorage: true) }
+            catch { errorMessage = error.localizedDescription; return false }
+        }
         let reset = await resetInstanceOnDisk()
         if !finished, !reset {
             statusMessage = "重置未完成：数据盘事务尚待恢复"
@@ -711,10 +759,9 @@ final class StandaloneRuntimeModel {
 
     /// Remove this instance's private settings and storage. The record is
     /// already gone when this runs; failure is reported without reviving it.
-    @discardableResult func discardInstanceData() async -> Bool {
-        guard let instanceID else { return true }
+    @discardableResult func discardInstanceData(retiredID: UUID) async -> Bool {
         do {
-            _ = try await runHelper(["instance-delete", "--instance-id", instanceID.uuidString.lowercased()])
+            _ = try await runHelper(["instance-delete", "--instance-id", retiredID.uuidString.lowercased()])
             return true
         } catch {
             errorMessage = "实例记录已删除，但未能清理它的数据：" + error.localizedDescription
@@ -784,6 +831,10 @@ final class StandaloneRuntimeModel {
         let debugger = debuggerRequest
         defer { operationCount -= 1 }
         do {
+            if let occupancy {
+                guard let instanceOwner, let bundledPrepared else { throw SimulatorError.invalidSession("实例占用登记已失效，请重新准备") }
+                self.instanceOwner = try occupancy.refresh(instanceOwner, sessionID: bundledPrepared.id)
+            }
             // H (session helper) and G (guest core) run under separate OS policies;
             // only this app launches G, through the native broker below.
             let native = try await Task.detached(priority: .userInitiated) {
@@ -816,6 +867,9 @@ final class StandaloneRuntimeModel {
             helperLaunch = launch
             isServing = true
             sessionURL = preparedRoot
+            if let occupancy, let instanceOwner, let bundledPrepared {
+                self.instanceOwner = try occupancy.refresh(instanceOwner, sessionID: bundledPrepared.id, helperPID: process.processIdentifier)
+            }
             try await broker.begin(helper: process)
             func checkCurrentAttempt() throws {
                 try Task.checkCancellation()
@@ -885,7 +939,14 @@ final class StandaloneRuntimeModel {
     }
 
     func attachExisting(_ url: URL) async {
-        guard !isBusy else { return }
+        guard !isBusy, !isBorrowedExternalSession, !isInstanceRecordRemoved else { return }
+        let canonical = url.resolvingSymlinksInPath()
+        if canonical.lastPathComponent == "session",
+           ExternalSessionScanner.isCLIContainer(canonical.deletingLastPathComponent().lastPathComponent),
+           canonical.deletingLastPathComponent().deletingLastPathComponent().path == ExternalSessionScanner.defaultTemporaryRoot.path {
+            errorMessage = "请选择匹配的设备实例，然后点击「连接 CLI 画面」"
+            return
+        }
         operationCount += 1
         defer { operationCount -= 1 }
         guard await stopOwnedHelper() else {
@@ -898,9 +959,58 @@ final class StandaloneRuntimeModel {
         statusMessage = "连接已有本机会话；关闭应用只断开该连接"
     }
 
-    @discardableResult func stop() async -> Bool {
+    func attachBorrowedExternalSession(at url: URL, expectedSessionID: UUID, expectedInstanceID: UUID) async {
+        guard canBorrowExternalSession, instanceID == expectedInstanceID else {
+            errorMessage = "当前实例已有本地会话，或 CLI 实例标识不匹配"
+            return
+        }
         operationCount += 1
         defer { operationCount -= 1 }
+        let token = revision
+        isBorrowedExternalSession = true
+        statusMessage = "正在连接 CLI 画面…"
+        do {
+            let scanner = ExternalSessionScanner(libraryRoot: firmwareRoot)
+            let verified = try await Task.detached {
+                try await scanner.connect(at: url, expectedSessionID: expectedSessionID, expectedInstanceID: expectedInstanceID)
+            }.value
+            do {
+                guard token == revision, !isInstanceRecordRemoved, !Task.isCancelled else { throw CancellationError() }
+                try await runtimeSession.attachVerified(verified.connection, status: verified.status)
+            } catch {
+                await verified.connection.close()
+                throw error
+            }
+            sessionURL = url
+            errorMessage = nil
+            statusMessage = "已连接 CLI 画面"
+        } catch {
+            if token == revision {
+                isBorrowedExternalSession = false
+                statusMessage = "CLI 画面未连接"
+                if !Task.isCancelled { errorMessage = "无法连接 CLI 画面：\(error.localizedDescription)" }
+            }
+        }
+    }
+
+    /// Release only the display and input connection.
+    func detach() {
+        runtimeSession.detach()
+        if isBorrowedExternalSession {
+            revision &+= 1
+            isBorrowedExternalSession = false
+            sessionURL = nil
+            statusMessage = "已断开 CLI 视图"
+        }
+    }
+
+    @discardableResult func stop() async -> Bool {
+        if isBorrowedExternalSession { detach(); return true }
+        operationCount += 1
+        defer {
+            operationCount -= 1
+            if !isBusy && !isServing { onIdle?() }
+        }
         revision &+= 1
         if finalizingSession == nil { await firmwareService.cancelAll() }
         let stopped = await stopOwnedHelper()
@@ -928,6 +1038,7 @@ final class StandaloneRuntimeModel {
                 let stopped = await self.stopOwnedHelper(expected: completed)
                 let storageFinished = stopped ? await self.finishAndReleaseSession() : false
                 guard token == self.revision else { return }
+                if stopped { self.onIdle?() }
                 if stopped && !storageFinished {
                     self.statusMessage = "设备已停止，数据保存尚未完成；请重试停止"
                     self.errorMessage = self.instanceStorageMessage
@@ -981,6 +1092,15 @@ final class StandaloneRuntimeModel {
         if let finalizingSession { return await finalizingSession.value }
         let task = Task { @MainActor in
             guard await self.finishInstanceStorage() else { return false }
+            if let occupancy = self.occupancy, let owner = self.instanceOwner {
+                do {
+                    try occupancy.release(owner)
+                    self.instanceOwner = nil
+                } catch {
+                    self.instanceStorageMessage = error.localizedDescription
+                    return false
+                }
+            }
             guard let root = self.ownedSessionRoot else { return true }
             do {
                 _ = try await self.runHelper(["session-release", "--session-root", root.path])

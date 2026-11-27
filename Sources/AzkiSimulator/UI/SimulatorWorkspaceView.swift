@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 @MainActor struct SimulatorWorkspaceView {
     static func canEnableSharing(runtime: StandaloneRuntimeModel, sharing: HostStatusSharingModel) -> Bool {
-        !runtime.isStopping && !sharing.isSharing && !sharing.isBusy
+        !runtime.isStopping && !runtime.isBorrowedExternalSession && !sharing.isSharing && !sharing.isBusy
     }
 
     static func coreControlsAvailable(runtime: StandaloneRuntimeModel, sharing: HostStatusSharingModel) -> Bool {
@@ -13,6 +13,46 @@ import UniformTypeIdentifiers
 
     static func canStopSharing(_ sharing: HostStatusSharingModel) -> Bool {
         (sharing.isSharing || sharing.sessionURL != nil) && !sharing.isBusy
+    }
+}
+
+@MainActor struct SimulatorCLIConnectionBanner: View {
+    let library: SimulatorInstanceLibrary
+    let instance: SimulatorInstanceContext
+
+    var body: some View {
+        let runtime = instance.runtime
+        if runtime.isBorrowedExternalSession {
+            let title = runtime.runtimeSession.isAttached ? "CLI 会话画面"
+                : runtime.isBusy ? "正在连接 CLI 画面…" : "CLI 会话已断开"
+            banner(title) {
+                Button("断开视图") { SimulatorInstanceActions.detach(instance) }
+                    .accessibilityIdentifier("simulator.detach-cli")
+            }
+        } else if let external = library.externalSessions[instance.id], instance.allowsOwnershipActions,
+                  !runtime.isServing, runtime.runtimeSession.manifest == nil, !instance.sharing.isSharing {
+            banner("检测到运行中的 CLI 会话") {
+                Button("连接 CLI 画面") {
+                    Task {
+                        await runtime.attachBorrowedExternalSession(at: external.directory,
+                            expectedSessionID: external.sessionID, expectedInstanceID: external.instanceID)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!runtime.canBorrowExternalSession || instance.sharing.isBusy || instance.sharing.sessionURL != nil)
+                .accessibilityIdentifier("simulator.attach-cli")
+            }
+        }
+    }
+
+    private func banner<Actions: View>(_ title: String, @ViewBuilder actions: () -> Actions) -> some View {
+        HStack(spacing: 10) {
+            Label(title, systemImage: "terminal").font(.callout.weight(.semibold))
+            Spacer()
+            actions()
+        }
+        .padding(9)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
     }
 }
 
@@ -39,7 +79,7 @@ import UniformTypeIdentifiers
     private var session: SimulatorSessionModel { runtime.runtimeSession }
     private var recording: SimulatorRecordingModel { instance.recording }
     private var guestOperations: SimulatorGuestOperationsModel { instance.guestOperations }
-    private var controlsAvailable: Bool { SimulatorInstanceActions.controlsAvailable(instance) }
+    private var controlsAvailable: Bool { instance.allowsOwnershipActions && SimulatorInstanceActions.controlsAvailable(instance) }
     private var allFilesSelected: Bool { runtime.qemuURL != nil && runtime.firmwareURL != nil && runtime.resourceURL != nil }
     private var adcAvailable: Bool {
         guard session.isRunning, case .array(let inputs)? = session.status?["hardwareInputs"] else { return false }
@@ -55,39 +95,39 @@ import UniformTypeIdentifiers
 
     var body: some View {
         Form {
-            SimulatorFirmwareControls(
-                runtime: runtime,
-                sharing: sharing,
-                recording: recording,
-                instanceName: instance.record.name,
-                onImportFirmware: { importFirmware = true }
-            )
+            if !runtime.isBorrowedExternalSession {
+                SimulatorFirmwareControls(runtime: runtime, sharing: sharing, recording: recording,
+                                          instanceName: instance.record.name, onImportFirmware: { importFirmware = true })
+                    .disabled(!instance.allowsOwnershipActions)
+            }
             sessionSection
-            Section("设备数据") {
-                SimulatorDeviceDataView(runtime: runtime, session: session, enabled: controlsAvailable) {
-                    editingFirmwareSettings = true
-                }
-                HStack(spacing: 8) {
-                    Button {
-                        Task {
-                            await recording.stop()
-                            if sharing.isSharing || sharing.sessionURL != nil { _ = await sharing.disable() }
-                            await runtime.coldRestart()
+            if !runtime.isBorrowedExternalSession {
+                Group {
+                    Section("设备数据") {
+                        SimulatorDeviceDataView(runtime: runtime, session: session, enabled: controlsAvailable) {
+                            editingFirmwareSettings = true
                         }
-                    } label: {
-                        Label(runtime.isServing ? "冷重启" : "冷启动", systemImage: "arrow.clockwise.circle")
+                        Button {
+                            Task {
+                                await recording.stop()
+                                if sharing.isSharing || sharing.sessionURL != nil { _ = await sharing.disable() }
+                                await runtime.coldRestart()
+                            }
+                        } label: {
+                            Label(runtime.isServing ? "冷重启" : "冷启动", systemImage: "arrow.clockwise.circle")
+                        }
+                        .buttonStyle(GeminiNeonButtonStyle(tone: .secondary, compact: true))
+                        .disabled(!controlsAvailable)
+                        .accessibilityIdentifier("simulator.cold-restart")
                     }
-                    .buttonStyle(GeminiNeonButtonStyle(tone: .secondary, compact: true))
-                    .disabled(runtime.isStopping)
-                    .accessibilityIdentifier("simulator.cold-restart")
-                    Spacer(minLength: 0)
+                    DisclosureGroup("应用与表盘") { packageSection }
+                    DisclosureGroup("连接") {
+                        SimulatorDeviceConnectionView(library: library, instance: instance, bluetooth: instance.bluetooth)
+                    }
+                    DisclosureGroup("调试", isExpanded: $showingAdvanced) { debugSection }
                 }
+                .disabled(!instance.allowsOwnershipActions)
             }
-            DisclosureGroup("应用与表盘") { packageSection }
-            DisclosureGroup("连接") {
-                SimulatorDeviceConnectionView(library: library, instance: instance, bluetooth: instance.bluetooth)
-            }
-            DisclosureGroup("调试", isExpanded: $showingAdvanced) { debugSection }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -171,15 +211,17 @@ import UniformTypeIdentifiers
                 .help(logsPresented ? "隐藏实时日志" : "显示实时日志")
                 .accessibilityIdentifier("simulator.logs-session")
 
-                Button {
-                    confirmingReset = true
-                } label: {
-                    Label("重置实例…", systemImage: "arrow.counterclockwise.circle")
+                if !runtime.isBorrowedExternalSession {
+                    Button {
+                        confirmingReset = true
+                    } label: {
+                        Label("重置实例…", systemImage: "arrow.counterclockwise.circle")
+                    }
+                    .buttonStyle(GeminiNeonButtonStyle(tone: .secondary, compact: true))
+                    .help("停止设备并清除此实例的运行缓存与错误；已保存的数据保留")
+                    .disabled(!controlsAvailable)
+                    .accessibilityIdentifier("simulator.reset-instance")
                 }
-                .buttonStyle(GeminiNeonButtonStyle(tone: .secondary, compact: true))
-                .help("停止设备并清除此实例的运行缓存与错误；已保存的数据保留")
-                .disabled(runtime.isStopping)
-                .accessibilityIdentifier("simulator.reset-instance")
             }
             if session.isAttached && session.image == nil {
                 GeminiStatusPill(text: "等待画面", tone: .connecting, compact: true)
@@ -213,6 +255,14 @@ import UniformTypeIdentifiers
     }
 
     @ViewBuilder private var debugSection: some View {
+        if let command = runtime.ownedAttachCommand {
+            Button("复制 atlas-sim attach 命令", systemImage: "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+                library.showToast("已复制 atlas-sim attach 命令")
+            }
+            .accessibilityIdentifier("simulator.copy-attach-command")
+        }
         DisclosureGroup("Studio 连接", isExpanded: $showingSharing) {
             HStack(spacing: 8) {
                 Button {

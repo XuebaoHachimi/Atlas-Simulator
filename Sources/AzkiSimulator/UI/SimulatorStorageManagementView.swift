@@ -114,7 +114,8 @@ import SwiftUI
                     if let registered = item.registered {
                         _ = await library.delete(registered)
                     } else {
-                        _ = await model.deleteOrphan(item.id)
+                        _ = await model.deleteOrphan(item.id, library: library)
+                        return
                     }
                     await model.refresh()
                 }
@@ -122,8 +123,8 @@ import SwiftUI
             Button("取消", role: .cancel) { pendingDelete = nil }
         } message: { item in
             Text(item.registered == nil
-                 ? "将移除未登记实例「\(item.name)」的整个数据目录和仍属于它的已停止临时会话。此操作不可撤销。"
-                 : "将停止并移除「\(item.name)」，同时删除它的所有 NAND/NOR 快照、固件设置和仍属于它的已停止临时会话。已导入的固件包保留。")
+                 ? "将移除未登记实例「\(item.name)」的整个数据目录。此操作不可撤销。"
+                 : "将停止并移除「\(item.name)」，同时删除它的所有 NAND/NOR 快照及固件设置。已导入的固件包保留。")
         }
     }
 

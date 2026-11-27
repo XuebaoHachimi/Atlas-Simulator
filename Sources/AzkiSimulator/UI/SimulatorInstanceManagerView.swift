@@ -47,6 +47,22 @@ import UniformTypeIdentifiers
             library.beginLaunchMaintenance()
             await library.catalog.loadCatalog()
         }
+        .task {
+            while !Task.isCancelled {
+                library.refreshInstances()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                await library.refreshExternalSessions()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            library.refreshInstances()
+            Task { await library.refreshExternalSessions() }
+        }
         .onChange(of: library.selectedID) { _, id in
             if id == nil { columnVisibility = .all }
         }
@@ -90,17 +106,22 @@ import UniformTypeIdentifiers
         Button(instance.runtime.isServing ? "重新启动" : "运行") {
             SimulatorInstanceActions.run(instance, library: library) { importFirmware = true }
         }
+        .disabled(!SimulatorInstanceActions.canRun(instance))
         if SimulatorInstanceActions.canStop(instance) {
             Button("停止") { SimulatorInstanceActions.stop(instance, library: library) }
         }
         Divider()
         Button("重命名…") { renaming = instance }
+            .disabled(!instance.allowsOwnershipActions)
             .accessibilityIdentifier("simulator.rename-instance.\(instance.id.uuidString)")
         Button("虚拟设备身份…") { editingIdentity = instance }
+            .disabled(!instance.allowsOwnershipActions)
         Button("在新窗口打开画面") { openWindow(id: "device-display", value: instance.id) }
         Button("重置实例…") { resetting = instance }
+            .disabled(!instance.allowsOwnershipActions)
         Divider()
         Button("删除实例…", role: .destructive) { deleting = instance }
+            .disabled(!instance.allowsOwnershipActions)
             .accessibilityIdentifier("simulator.delete-instance.\(instance.id.uuidString)")
     }
 
@@ -631,6 +652,8 @@ private struct SimulatorInspectorAttachment: ViewModifier {
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
                     .padding(.bottom, 6)
+                SimulatorCLIConnectionBanner(library: library, instance: instance)
+                    .padding(.horizontal, 16)
 
                 ZStack {
                     GeminiDeviceStageAura(
@@ -694,6 +717,9 @@ private struct SimulatorInspectorAttachment: ViewModifier {
                     .overlay(Capsule().strokeBorder(GeminiPalette.hairlineBorder(for: colorScheme), lineWidth: 1))
             }
             Spacer(minLength: 0)
+            if instance.isRemovedFromDisk {
+                GeminiStatusPill(text: "已从实例列表移除", tone: .warning, compact: true)
+            }
             if instance.sharing.isSharing {
                 GeminiStatusPill(text: "Studio 共享中", tone: .connecting, compact: true)
             }

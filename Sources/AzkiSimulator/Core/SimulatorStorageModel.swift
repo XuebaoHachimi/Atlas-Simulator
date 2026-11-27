@@ -170,16 +170,15 @@ final class SimulatorStorageModel {
     /// Delete data for a folder whose record is no longer in instances.json.
     /// Registered instances go through SimulatorInstanceLibrary so their record
     /// is removed first; this is only for a leftover folder.
-    func deleteOrphan(_ identifier: String) async -> Bool {
+    func deleteOrphan(_ identifier: String, library: SimulatorInstanceLibrary) async -> Bool {
         guard !isBusy else { return false }
         isBusy = true
         defer { isBusy = false }
         do {
-            struct Receipt: Decodable { let removed: Bool?; let sessionsRemoved: [String]? }
-            let receipt = try decode(Receipt.self, from: await service.run(
-                ["instance-delete", "--instance-id", identifier]))
-            lastMessage = "已删除未登记实例的数据" +
-                ((receipt.sessionsRemoved?.isEmpty == false) ? "及其临时会话。" : "。")
+            guard let id = UUID(uuidString: identifier) else { throw SimulatorInstanceStoreError.invalid("实例 ID 无效") }
+            let retired = try library.retireUnregisteredData(id)
+            _ = try await service.run(["instance-delete", "--instance-id", retired.uuidString.lowercased()])
+            lastMessage = "已删除未登记实例的数据。"
             errorMessage = nil
             await loadReport()
             return true

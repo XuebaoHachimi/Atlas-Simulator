@@ -8,7 +8,7 @@ import SwiftUI
     }
 
     static func canRun(_ instance: SimulatorInstanceContext) -> Bool {
-        !instance.runtime.isStopping
+        instance.allowsOwnershipActions && !instance.runtime.isStopping
     }
 
     static func canCreateReason(_ library: SimulatorInstanceLibrary) -> String? {
@@ -17,9 +17,10 @@ import SwiftUI
     }
 
     static func canStop(_ instance: SimulatorInstanceContext) -> Bool {
-        !instance.runtime.isStopping
+        !instance.runtime.isStopping && !instance.runtime.isBorrowedExternalSession
             && (instance.runtime.isServing
                 || instance.runtime.isBusy
+                || instance.runtime.hasInstanceReservation
                 || instance.runtime.runtimeSession.isAttached
                 || instance.sharing.isSharing
                 || instance.sharing.sessionURL != nil
@@ -28,7 +29,7 @@ import SwiftUI
     }
 
     static func canDetach(_ instance: SimulatorInstanceContext) -> Bool {
-        !instance.runtime.isStopping && instance.runtime.runtimeSession.isAttached
+        !instance.runtime.isStopping && (instance.runtime.isBorrowedExternalSession || instance.runtime.runtimeSession.isAttached)
     }
 
     static func isWatch(_ instance: SimulatorInstanceContext) -> Bool {
@@ -48,6 +49,7 @@ import SwiftUI
 
     static func canToggleRecording(_ instance: SimulatorInstanceContext) -> Bool {
         !instance.recording.isFinishing
+            && !instance.runtime.isBorrowedExternalSession
             && (instance.recording.isRecording
                 || instance.runtime.isServing
                 || instance.runtime.runtimeSession.isAttached)
@@ -63,7 +65,7 @@ import SwiftUI
     ) {
         let runtime = instance.runtime
         Task {
-            guard !runtime.isStopping else { return }
+            guard canRun(instance) else { return }
 
             if instance.sharing.isSharing || instance.sharing.sessionURL != nil {
                 library?.showToast("已自动关闭 Studio 只读共享，正在准备启动…")
@@ -122,10 +124,10 @@ import SwiftUI
             if instance.sharing.isSharing || instance.sharing.sessionURL != nil {
                 _ = await instance.sharing.disable()
             }
-            if instance.runtime.isServing || instance.runtime.isBusy {
+            if instance.runtime.isServing || instance.runtime.isBusy || instance.runtime.hasInstanceReservation {
                 await instance.runtime.stop()
             } else if instance.runtime.runtimeSession.isAttached {
-                instance.runtime.runtimeSession.detach()
+                instance.runtime.detach()
                 library?.showToast("已断开外部设备会话")
             }
         }
@@ -134,7 +136,7 @@ import SwiftUI
     static func detach(_ instance: SimulatorInstanceContext) {
         Task {
             await instance.recording.stop()
-            instance.runtime.runtimeSession.detach()
+            instance.runtime.detach()
         }
     }
 
@@ -178,13 +180,13 @@ import SwiftUI
     /// Importing firmware writes to the shared library under a lock and never
     /// interferes with running VMs, so it stays freely accessible.
     static func importFirmware(_ instance: SimulatorInstanceContext) -> Bool {
-        !instance.runtime.isStopping
+        !instance.runtime.isStopping && !instance.runtime.isBorrowedExternalSession
     }
 
     static func confirmRun(_ instance: SimulatorInstanceContext, review: SimulatorRunReview) {
         instance.runReview = nil
         let runtime = instance.runtime
-        guard !runtime.isStopping, runtime.canStartPrepared, runtime.selectedSummary == review.summary,
+        guard instance.allowsOwnershipActions, !runtime.isStopping, runtime.canStartPrepared, runtime.selectedSummary == review.summary,
               runtime.preparedRunLimitSeconds == review.runLimitSeconds else {
             runtime.errorMessage = "准备的文件已变化，请重新准备并核对指纹。"
             return
@@ -336,7 +338,7 @@ extension FocusedValues {
             Button("停止") { if let instance { SimulatorInstanceActions.stop(instance, library: library) } }
                 .keyboardShortcut(".")
                 .disabled(instance.map { !SimulatorInstanceActions.canStop($0) } ?? true)
-            Button("断开") { if let instance { SimulatorInstanceActions.detach(instance) } }
+            Button("断开视图") { if let instance { SimulatorInstanceActions.detach(instance) } }
                 .disabled(instance.map { !SimulatorInstanceActions.canDetach($0) } ?? true)
             Divider()
             Button("截图") { if let instance { SimulatorInstanceActions.screenshot(instance, library: library) } }
@@ -356,11 +358,11 @@ extension FocusedValues {
             .disabled(instance.map { !SimulatorInstanceActions.watchButtonsAvailable($0) } ?? true)
             Divider()
             Button("虚拟设备身份…") { library?.requestedIdentityID = instance?.id }
-                .disabled(instance == nil || library?.storageAvailable != true)
+                .disabled(instance?.allowsOwnershipActions != true || library?.storageAvailable != true)
             Button("重置实例…") { library?.requestedResetID = instance?.id }
-                .disabled(instance == nil)
+                .disabled(instance?.allowsOwnershipActions != true)
             Button("删除实例…") { library?.requestedDeleteID = instance?.id }
-                .disabled(instance == nil || library?.storageAvailable != true)
+                .disabled(instance?.allowsOwnershipActions != true || library?.storageAvailable != true)
         }
         CommandMenu("存储") {
             Button("存储管理…") { openWindow(id: "storage") }
