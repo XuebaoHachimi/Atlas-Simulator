@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from support import fixture, make_session, private_file, simulator_at
 from atlas_sim import AtlasError, Deadline, atomic_output, path_contains, private_dir, write_json
-from atlas_sim import logs, snapshots, vision
+from atlas_sim import logs, matrix, snapshots, vision
 from atlas_sim.client import Client, unix_path
 from atlas_sim.ownership import InstanceOccupancy
 from atlas_sim.session import Simulator, _start, reserve
@@ -844,6 +844,93 @@ class PreparationTests(unittest.TestCase):
         self.assertNotIn("launch_token", session)
         self.assertEqual(existing.exception.code, "instance_busy")
         self.assertNotIn("launch_token", existing.exception.details)
+
+    def test_matrix_cleans_original_session_before_propagating_first_frame_interrupt(self):
+        options = {"serial": "TEST", "address": "02:11:22:33:44:55"}
+        prepare = self._prepare(True, {"skipOOBE": True, "virtualIdentity": options}, options)
+        interrupt = KeyboardInterrupt("first frame interrupted")
+        directory = self.root / "p67"
+        device = {"model": "p67", "profile": "profile", "firmware": "fixture", "ap_sha256": "a" * 64,
+                  "build_id": 5, "steps": [{"action": "pkg_install"}]}
+        observed = {}
+
+        def frame(*_args):
+            observed.update(self.sim.registry.session("matrix-test-p67"))
+            raise interrupt
+
+        def stop(target, *, expected_session, commit, export_logs, timeout):
+            self.assertEqual((target, expected_session), (observed["session"], (observed["id"], observed["session"])))
+            self.assertTrue(commit)
+            self.assertEqual(export_logs, directory / "logs")
+            self.sim._clear_owner(observed)
+            self.sim.registry.remove_session(observed)
+            return {"committed": True, "cleanup": "reaped"}
+
+        with patch.object(self.sim.instances, "create", side_effect=lambda name, profile, **_: self.sim.registry.create(name, profile)), \
+                patch("atlas_sim.env.Environment.call", side_effect=prepare), patch.object(matrix, "_disk_space", return_value={}), \
+                patch("atlas_sim.session.subprocess.Popen", return_value=MagicMock(pid=41200)) as launch, \
+                patch("atlas_sim.session.reap_in_background"), patch("atlas_sim.session.process_identity", return_value=None), \
+                patch("atlas_sim.session._start", return_value={"generation": 7}), \
+                patch.object(vision, "wait_stable_frame", side_effect=frame), patch.object(self.sim, "down", side_effect=stop) as down:
+            with self.assertRaises(KeyboardInterrupt) as failed:
+                matrix._row(self.sim, {}, device, directory, "test")
+        self.assertIs(failed.exception, interrupt)
+        launch.assert_called_once()
+        down.assert_called_once()
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+        self.assertNotIn("matrix-test-p67", self.sim.registry.read()["instances"])
+        result = json.loads((directory / "device.json").read_text())
+        self.assertEqual((result["session_id"], result["session_directory"]), (observed["id"], observed["session"]))
+        self.assertTrue(result["reclaimed"])
+
+    def test_matrix_retries_unstarted_cleanup_without_logs_then_reclaims_and_continues(self):
+        options = {"serial": "TEST", "address": "02:11:22:33:44:55"}
+        prepare = self._prepare(True, {"skipOOBE": True, "virtualIdentity": options}, options, socket_ready=False)
+        output = self.root / "out"
+        devices = [{"model": model, "profile": "profile", "firmware": "fixture", "ap_sha256": "a" * 64,
+                    "build_id": 5, "steps": [{"action": "pkg_install"}]} for model in ("p67", "n67")]
+        transactions = []
+
+        def runtime(action, *args, **kwargs):
+            if action != "instance-storage-finish":
+                return prepare(action, *args, **kwargs)
+            session = Path(args[args.index("--session") + 1])
+            binding = json.loads((session / "instance-storage.json").read_text())
+            receipt = {"ok": True, "version": 1, "instanceID": binding["instanceID"],
+                       "transactionID": binding["transactionID"], "committed": False,
+                       "consistency": "previous-snapshot-preserved", "previousRevision": None, "revision": None}
+            write_json(session / "instance-storage-result.json", receipt)
+            transactions.append(receipt)
+            return receipt
+
+        with patch.object(self.sim.instances, "create", side_effect=lambda name, profile, **_: self.sim.registry.create(name, profile)), \
+                patch("atlas_sim.env.Environment.call", side_effect=runtime), \
+                patch("atlas_sim.session.subprocess.Popen", side_effect=OSError("spawn failed")) as launch, \
+                patch.object(self.sim, "down", wraps=self.sim.down) as down, \
+                patch.object(matrix, "preflight", return_value={"devices": devices, "resolved_profiles": []}), \
+                patch.object(matrix, "_warm_storage"), patch.object(matrix, "_disk_space", return_value={}):
+            result = matrix.run(self.sim, self.root / "recipe", output)
+
+        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(down.call_count, 6)
+        self.assertEqual(len(transactions), 2)
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+        self.assertEqual(set(self.sim.registry.read()["instances"]), {"band"})
+        for index, row in enumerate(result["devices"]):
+            self.assertEqual(row["steps"][0]["error"]["code"], "up_failed")
+            self.assertTrue(row["reclaimed"])
+            first, retry, discard = down.call_args_list[index * 3:index * 3 + 3]
+            for call in (first, retry, discard):
+                self.assertEqual(call.args, (row["session_directory"],))
+                self.assertEqual(call.kwargs["expected_session"], (row["session_id"], row["session_directory"]))
+            self.assertEqual(first.kwargs["export_logs"], output / row["model"] / "logs")
+            self.assertTrue(first.kwargs["commit"] and retry.kwargs["commit"])
+            self.assertNotIn("export_logs", retry.kwargs)
+            self.assertTrue(discard.kwargs["discard"])
+            by_step = {step["step"]: step for step in row["steps"]}
+            self.assertEqual(by_step["stop_commit"]["error"]["code"], "storage_rolled_back")
+            self.assertEqual(by_step["stop_discard"]["receipt"]["receipt"], transactions[index])
+            self.assertFalse(Path(row["session_directory"]).exists())
 
     def test_retry_clears_orphan_clean_preparation(self):
         container, _, identity = reserve()

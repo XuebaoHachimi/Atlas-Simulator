@@ -579,7 +579,7 @@ class Simulator:
             yield
 
     def up(self, target, *, profile=None, timeout=90, gdb=False, gdb_port=None, gdb_wait=False,
-           skip_oobe=None, virtual_serial=None, virtual_address=None, launch_token=None):
+           skip_oobe=None, virtual_serial=None, virtual_address=None, launch_token=None, on_prepared=None):
         try:
             instance = self.instances.resolve(target)
         except AtlasError as error:
@@ -592,10 +592,10 @@ class Simulator:
                 raise AtlasError("instance_not_found", "Matrix launch requires the exact created instance UUID")
             return self._up(name, instance, profile, timeout, gdb or gdb_wait or gdb_port is not None, gdb_port, gdb_wait,
                             skip_oobe=skip_oobe, virtual_serial=virtual_serial, virtual_address=virtual_address,
-                            launch_token=launch_token)
+                            launch_token=launch_token, on_prepared=on_prepared)
 
     def _up(self, name, instance, profile, timeout, gdb, gdb_port, gdb_wait, *, env=None,
-            skip_oobe=None, virtual_serial=None, virtual_address=None, launch_token=None):
+            skip_oobe=None, virtual_serial=None, virtual_address=None, launch_token=None, on_prepared=None):
         deadline = Deadline(timeout)
         env = env or self.env
         if gdb_port is not None and (type(gdb_port) is not int or not 0 <= gdb_port <= 65535):
@@ -654,10 +654,10 @@ class Simulator:
                 _validate_launch_profile(None, profile, virtual_serial, virtual_address)
             return self._launch(name, instance, profile, deadline, gdb, gdb_port, gdb_wait, env, occupancy,
                                 skip_oobe, virtual_serial, virtual_address, profile_override=profile_override,
-                                launch_token=launch_token)
+                                launch_token=launch_token, on_prepared=on_prepared)
 
     def _launch(self, name, instance, profile, deadline, gdb, gdb_port, gdb_wait, env, occupancy,
-                skip_oobe, virtual_serial, virtual_address, *, profile_override=None, launch_token=None):
+                skip_oobe, virtual_serial, virtual_address, *, profile_override=None, launch_token=None, on_prepared=None):
         explicit_identity = virtual_serial is not None or virtual_address is not None
         options = _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, virtual_address)
         root, nonce, identity = reserve()
@@ -723,6 +723,8 @@ class Simulator:
                                          f"Firmware {profile} does not support --virtual-serial or --virtual-address",
                                          exit_code=2)
             self.registry.save_session(item)
+            if on_prepared is not None:
+                on_prepared(dict(item))
             command = env.command("serve", session, "--no-discovery", "--approved-identity-sha256", digest)
             item["helper_launch_requested"] = True
             self.registry.save_session(item)

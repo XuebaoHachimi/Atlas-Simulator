@@ -4,9 +4,9 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import stat
 import sys
-import tempfile
 from threading import Thread
 import time
 import unicodedata
@@ -135,27 +135,36 @@ def local_json(directory, name, limit=65536, *, private=False):
 
 
 @contextmanager
-def atomic_output(destination):
-    destination = path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix="." + destination.name + ".", dir=destination.parent)
+def atomic_output(destination, *, dir_fd=None):
+    if dir_fd is None:
+        destination = path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        parent = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            with atomic_output(destination, dir_fd=parent) as stream:
+                yield stream
+        finally:
+            os.close(parent)
+        return
+    filename = Path(destination).name
+    name = f".{filename}.{secrets.token_hex(16)}"
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "wb") as stream:
             yield stream
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, destination)
-        dir_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        os.replace(name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
     finally:
-        Path(name).unlink(missing_ok=True)
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
 
 
-def write_json(destination, value):
-    with atomic_output(destination) as stream:
+def write_json(destination, value, *, dir_fd=None):
+    with atomic_output(destination, dir_fd=dir_fd) as stream:
         stream.write((json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode())
 
 

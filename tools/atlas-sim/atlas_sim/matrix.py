@@ -10,7 +10,7 @@ import re
 import time
 import uuid
 
-from . import AtlasError, Deadline, atomic_output, open_regular, path, private_dir, write_json
+from . import DIR_FLAGS, AtlasError, Deadline, atomic_output, open_regular, path, private_dir, write_json
 from . import gestures, logs, packages, vision
 from .client import is_uuid
 from .session import TMP_ROOT
@@ -297,12 +297,13 @@ def _error(exception):
     return AtlasError("matrix_step_failed", str(exception)).result()
 
 
-def _row(simulator, config, device, directory, run_id):
+def _row(simulator, config, device, directory, run_id, *, directory_fd=None):
     model = device["model"]
     name = "matrix-" + run_id + "-" + model
     result = {key: device[key] for key in ("model", "profile", "firmware", "ap_sha256", "build_id")}
     result.update(alias=name, steps=[], reclaimed=True)
-    directory.mkdir(mode=0o700)
+    if directory_fd is None:
+        directory.mkdir(mode=0o700)
 
     def step(label, call, required=True):
         start = time.monotonic()
@@ -331,7 +332,7 @@ def _row(simulator, config, device, directory, run_id):
         launch_token = uuid.uuid4().hex
         try:
             receipt = simulator.up(result["instance_id"], timeout=min(deadline.check(), option("boot_timeout", 100)),
-                                   launch_token=launch_token)
+                                   launch_token=launch_token, on_prepared=remember_session)
         except AtlasError as error:
             if error.details.get("launch_token") == launch_token:
                 remember_session(error.details.get("session"))
@@ -405,7 +406,7 @@ def _row(simulator, config, device, directory, run_id):
         result["diskVerified"] = "freeBeforeBytes" in result and disk_after
         result["ok"] = result["reclaimed"] and "manager_sha256" in result and all(
             item["ok"] for item in result["steps"] if item["required"])
-        write_json(directory / "device.json", result)
+        write_json(directory / "device.json", result, dir_fd=directory_fd)
     return result
 
 
@@ -427,10 +428,13 @@ def _cleanup(simulator, session, directory, timeout):
     try:
         result = simulator.down(session["session"], timeout=deadline.check(), **arguments)
     except AtlasError as error:
-        if error.code != "bundled_input_error" or error.details.get("cleanup") != "reaped":
+        if error.code == "archive_unavailable":
+            # A helper that never started has no log generation. Settle its
+            # original storage transaction before the row attempts discard.
+            del arguments["export_logs"]
+        elif error.code != "bundled_input_error" or error.details.get("cleanup") != "reaped":
             raise
-        # An APFS writeback can settle after the first post-exit hash. Retry
-        # the same retained transaction once, preserving its original evidence.
+        # Also retry once after a reaped process's APFS writeback settles.
         result = simulator.down(session["session"], timeout=deadline.check(), **arguments)
     if result.get("status") == "not_started":
         return result
@@ -447,7 +451,7 @@ def _reclaim(simulator, instance_id):
     return result
 
 
-def _report(directory, config, rows, issue=None, checked=None):
+def _report(directory, config, rows, issue=None, checked=None, *, directory_fd):
     value = {"ok": issue is None and all(row["ok"] for row in rows), "version": 2,
              "status": "preflight_failed" if issue else "preflight_passed" if checked is not None else "completed",
              "path": str(directory),
@@ -456,7 +460,7 @@ def _report(directory, config, rows, issue=None, checked=None):
         value["preflight"] = checked
     if issue:
         value["preflight"] = issue
-    write_json(directory / "summary.json", value)
+    write_json(directory / "summary.json", value, dir_fd=directory_fd)
     lines = ["# Atlas Hub 模拟器验收", "", "**结果** " + ("通过" if value["ok"] else "失败"), ""]
     if issue:
         lines.append(issue["error"]["message"])
@@ -471,7 +475,7 @@ def _report(directory, config, rows, issue=None, checked=None):
             if not steps:
                 steps = row["error"]["message"].replace("|", "\\|").replace("\n", " ")
             lines.append(f"| [{row['model']}]({row['model']}/device.json) | {'通过' if row['ok'] else '失败'} | {steps} |")
-    with atomic_output(directory / "report.md") as stream:
+    with atomic_output(directory / "report.md", dir_fd=directory_fd) as stream:
         stream.write(("\n".join(lines) + "\n").encode())
     return value
 
@@ -480,12 +484,14 @@ def _report(directory, config, rows, issue=None, checked=None):
 def _lock_output(output):
     # Lock the directory inode so alternate paths share the reservation, with
     # no marker in the report directory or state left behind on process exit.
-    fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    directory = output.resolve(strict=True)
+    fd = os.open(directory, DIR_FLAGS)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        if not os.path.samestat(os.fstat(fd), output.stat()):
+        identity = os.fstat(fd)
+        if not os.path.samestat(identity, directory.lstat()) or not os.path.samestat(identity, output.stat()):
             raise AtlasError("matrix_output_changed", "Matrix output directory changed while waiting for its lock")
-        yield
+        yield directory, fd
     finally:
         os.close(fd)
 
@@ -495,8 +501,8 @@ def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
         raise AtlasError("invalid_jobs", "Atlas Hub acceptance requires --jobs 1", exit_code=2)
     output = path(output)
     output.mkdir(parents=True, exist_ok=True)
-    with simulator.registry.library_lock("matrix-run"), _lock_output(output):
-        if any(output.iterdir()):
+    with simulator.registry.library_lock("matrix-run"), _lock_output(output) as (output, output_fd):
+        if os.listdir(output_fd):
             raise AtlasError("matrix_output_exists", "Matrix output must be an empty directory")
         try:
             config = preflight(simulator, recipe)
@@ -504,24 +510,31 @@ def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
             if preflight_only:
                 verified = [{key: row[key] for key in ("model", "profile", "firmware", "ap_sha256", "build_id")}
                             for row in config["devices"]]
-                return _report(output, recipe, [], checked={"devices": verified, "freeBytes": free})
+                return _report(output, recipe, [], checked={"devices": verified, "freeBytes": free}, directory_fd=output_fd)
             _warm_storage(simulator, config["resolved_profiles"])
         except (AtlasError, OSError, ValueError, TypeError) as error:
-            return _report(output, recipe, [], _error(error))
+            return _report(output, recipe, [], _error(error), directory_fd=output_fd)
         rows = []
         run_id = uuid.uuid4().hex[:10]
         stop = False
         for row in config["devices"]:
             model = row["model"]
+            directory = output / model
+            os.mkdir(model, mode=0o700, dir_fd=output_fd)
+            row_fd = os.open(model, DIR_FLAGS, dir_fd=output_fd)
             try:
-                if stop:
-                    raise AtlasError("matrix_blocked", "Prior row did not verify cleanup or free space")
-                result = _row(simulator, config, row, output / model, run_id)
-                stop = not (result["reclaimed"] and result["diskVerified"])
-            except Exception as error:
-                stop = True
-                result = {"model": model, **_error(error), "steps": []}
-                (output / model).mkdir(mode=0o700, exist_ok=True)
-                write_json(output / model / "device.json", result)
+                try:
+                    if stop:
+                        raise AtlasError("matrix_blocked", "Prior row did not verify cleanup or free space")
+                    if not os.path.samestat(os.fstat(row_fd), directory.lstat()):
+                        raise AtlasError("matrix_output_changed", "Matrix row path no longer matches the locked output")
+                    result = _row(simulator, config, row, directory, run_id, directory_fd=row_fd)
+                    stop = not (result["reclaimed"] and result["diskVerified"])
+                except Exception as error:
+                    stop = True
+                    result = {"model": model, **_error(error), "steps": []}
+                    write_json(directory / "device.json", result, dir_fd=row_fd)
+            finally:
+                os.close(row_fd)
             rows.append(result)
-        return _report(output, recipe, rows)
+        return _report(output, recipe, rows, directory_fd=output_fd)

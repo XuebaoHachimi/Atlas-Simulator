@@ -478,7 +478,7 @@ class MatrixMcpTests(unittest.TestCase):
             modules = {"firmware_catalog": catalog, "instance_storage": storage,
                        "bundled_runtime": bundled, "minative": MagicMock()}
 
-            def worker(_sim, config, row, output, run_id):
+            def worker(_sim, config, row, output, run_id, *, directory_fd):
                 self.assertTrue((sim.env.library / "instances").is_dir())
                 self.assertEqual({p.name for p in (sim.env.library / ".storage/erased").iterdir()}, {"8", "96"})
                 self.assertEqual(row["steps"][0]["expected_sha256"], package_digest)
@@ -714,11 +714,11 @@ class MatrixMcpTests(unittest.TestCase):
             preflighting, release_preflight, reporting, release, waiting, second_preflight = (
                 threading.Event() for _ in range(6))
             real_report = matrix._report
-            def report(output, recipe, rows):
+            def report(output, recipe, rows, *, directory_fd):
                 if recipe == first_recipe:
                     reporting.set()
                     self.assertTrue(release.wait(5))
-                return real_report(output, recipe, rows)
+                return real_report(output, recipe, rows, directory_fd=directory_fd)
             def run_second():
                 waiting.set()
                 return matrix.run(second, second_recipe, output_alias, preflight_only=True)
@@ -754,6 +754,36 @@ class MatrixMcpTests(unittest.TestCase):
             preflight.assert_called_once_with(first, first_recipe)
             self.assertEqual(json.loads((output / "summary.json").read_text())["recipe"], str(first_recipe))
             self.assertTrue((output / "report.md").is_file())
+
+    def test_matrix_publishes_to_locked_output_after_symlink_retarget(self):
+        with fixture() as directory:
+            root = Path(directory).resolve()
+            sim = simulator_at(root)
+            output, locked, foreign = (root / name for name in ("out", "original", "foreign"))
+            locked.mkdir()
+            foreign.mkdir()
+            sentinel = foreign / "summary.json"
+            sentinel.write_text("other run")
+            output.symlink_to(locked, target_is_directory=True)
+            device = {"model": "p67", "profile": "miwear.watch.p67@3.101.043", "firmware": "fixture",
+                      "ap_sha256": "a" * 64, "build_id": 5, "steps": [{"action": "pkg_install"}]}
+
+            def preflight(*_args):
+                output.unlink()
+                output.symlink_to(foreign, target_is_directory=True)
+                return {"devices": [device], "resolved_profiles": []}
+
+            with patch.object(matrix, "preflight", side_effect=preflight), patch.object(matrix, "_warm_storage"), \
+                    patch.object(matrix, "_disk_space", return_value={}), \
+                    patch.object(sim, "up", side_effect=AtlasError("fixture_up", "Fixture prevented launch")):
+                result = matrix.run(sim, root / "recipe", output)
+            self.assertEqual(result["path"], str(locked))
+            self.assertEqual(result["devices"][0]["steps"][0]["error"]["code"], "fixture_up")
+            self.assertEqual(json.loads((locked / "p67/device.json").read_text()), result["devices"][0])
+            self.assertEqual(json.loads((locked / "summary.json").read_text()), result)
+            self.assertTrue((locked / "report.md").is_file())
+            self.assertEqual(list(foreign.iterdir()), [sentinel])
+            self.assertEqual(sentinel.read_text(), "other run")
 
     def test_runtime_and_mcp_ignore_custom_pythonpath_and_site_hooks(self):
         with fixture() as directory:
