@@ -102,7 +102,8 @@ PACKAGE=$(jq -r .readbackReceipt.package_name ./app-install.json)
 "$SIM" -s band interconnect open "$PACKAGE" "$OP" --json > ./app-bridge.json
 BRIDGE=$(jq -r .bridgeID ./app-bridge.json)
 GEN=$(jq -r .generation ./app-bridge.json)
-"$SIM" -s band interconnect send "$BRIDGE" "$PACKAGE" "$GEN" 0102 --json
+PING=$(printf '%s' '{"type":"probe_ping","id":"hello"}' | xxd -p -c 1024)
+"$SIM" -s band interconnect send "$BRIDGE" "$PACKAGE" "$GEN" "$PING" --json
 "$SIM" -s band interconnect poll "$BRIDGE" "$PACKAGE" "$GEN" --json
 "$SIM" -s band interconnect close "$BRIDGE" --json
 ```
@@ -116,10 +117,12 @@ RPK 安装器返回成功后，运行器查原固件的快应用库存，要求�
 | `external-open` | `packageName`、`installOperationID` → `bridgeID`、`sessionID`、`generation`、`packageName`、`maxPayloadBytes`、`readbackReceipt`。 |
 | `external-status` | `bridgeID` → 桥状态、包名和连接代次。 |
 | `external-interconnect-send` | `bridgeID`、`packageName`、`generation`、`value`（十六进制，1–768 字节，上限同时受协商 MPS 约束）→ `operationID`。 |
-| `external-interconnect-poll` | `bridgeID`、`packageName`、`generation` → `event: null`、`{kind: "transportAck", operationID}` 或 `{kind: "message", value}`。每次最多取出一个事件。 |
+| `external-interconnect-poll` | `bridgeID`、`packageName`、`generation` → `event: null`、`{kind: "transportAck", operationID}` 或 `{kind: "message", value}`。每次最多取出一个事件，`message.value` 是完整内容的十六进制，运行器接收上限为 16,384 字节。 |
 | `external-close` | `bridgeID` → `closed: true`。掉线后也可关闭失效的桥。 |
 
-运行器经虚拟 GATT 使用 MiWear 加密业务通道。发送为 `20/8`，携带目标包名、库存读回的指纹和内容。接收为 `20/9`，按包名路由，固件若回传指纹则同时核对。 `transportAck` 确认可传输，应用层应以自己的响应或序号确认业务完成。现有表盘管理器继续使用原生 `external-open`（无包名）与 `external-request` 的原始 ATT 转发。
+运行器经虚拟 GATT 使用 MiWear 加密业务通道。包桥打开时为该包发布 `20/7`（`PhoneAppStatus.connected`），并用同一帧应答包名和指纹均匹配的 `20/6` 查询。发送为 `20/8`，携带目标包名、库存读回的指纹和内容。腕端可调用 `interconnect.instance().send({ data: obj })`，对应的 `20/9` 内容以原始字节交给 `poll`，按包名路由，固件若回传指纹则同时核对。 `transportAck` 只确认传输，应用层可用响应中的请求序号确认业务完成。现有表盘管理器继续使用原生 `external-open`（无包名）与 `external-request` 的原始 ATT 转发。
+
+关闭包桥后可运行 `pkg uninstall "$PACKAGE"`。运行器在收到卸载传输确认或对应的业务终态后读取快应用库存，等目标包消失才返回 `guestUninstallVerified: true`。卸载回执提供 `installerTerminalObserved` 和 `inventoryReadbacks`。
 
 ## 五机型矩阵
 

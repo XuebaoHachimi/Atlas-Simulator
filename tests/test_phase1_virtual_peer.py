@@ -2,9 +2,11 @@ import binascii
 import json
 import os
 from pathlib import Path
+import socket
 import struct
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -55,6 +57,9 @@ class GuestAPI:
 
     def receive(self, payload):
         self.events.append(SessionEvent(self.session, self.generation, "business_message", 1, 2, payload))
+
+    def ack(self, request_id):
+        self.events.append(SessionEvent(self.session, self.generation, "transport_ack", request_id=request_id))
 
 
 def inventory(*entries):
@@ -181,12 +186,27 @@ class QuickappBridgeTests(unittest.TestCase):
             self.assertIsInstance(bridge, PackageBridge)
             self.assertEqual(opened["generation"], api.generation)
             self.assertEqual(opened["maxPayloadBytes"], 768)
+            ready = api.sent[-1][2]
+            kind, fields = wire.route(ready)
+            self.assertEqual(kind, (20, 7))
+            phone_status = fields.message(22).message(8)
+            self.assertEqual(phone_status.number(2), 1)
+            self.assertEqual((phone_status.message(1).text(1), phone_status.message(1).data(2)),
+                             (NAME, FINGERPRINT))
             with self.assertRaisesRegex(ValueError, "owns guest connection"):
                 service._dispatch({"command": "inventory"})
             route = {"bridgeID": opened["bridgeID"], "packageName": NAME, "generation": api.generation}
             def call(command, **fields):
                 arguments = runtime_peer.validate_arguments(command, {**route, **fields})
                 return service._dispatch_external(request(json.dumps(arguments).encode()))
+            api.ack(f"{api.generation}:{len(api.sent)}")
+            before_queries = len(api.sent)
+            for package, fp in ((OTHER, FINGERPRINT), (NAME, b""), (NAME, b"other"), (NAME, FINGERPRINT)):
+                query = wire.blob(1, package) + wire.blob(2, fp)
+                api.receive(wire.envelope(20, 6, 22, wire.blob(5, query)))
+            bridge.tick()
+            self.assertEqual(api.sent[before_queries:], [(1, 2, ready)])
+            self.assertIsNone(call("external-interconnect-poll")["event"])
             with self.assertRaisesRegex(ValueError, "Stale or foreign"):
                 call("external-interconnect-send", packageName=OTHER, value=b"irrelevant".hex())
             sent = call("external-interconnect-send", value=b"request".hex())
@@ -194,7 +214,7 @@ class QuickappBridgeTests(unittest.TestCase):
             message = fields.message(22).message(9)
             self.assertEqual((message.message(1).text(1), message.message(1).data(2), message.data(2)),
                              (NAME, FINGERPRINT, b"request"))
-            api.events.append(SessionEvent(api.session, api.generation, "transport_ack", request_id=sent["operationID"]))
+            api.ack(sent["operationID"])
             for package, fp in ((OTHER, b""), (NAME, b"other"), (NAME, FINGERPRINT)):
                 envelope = wire.blob(1, wire.blob(1, package) + wire.blob(2, fp)) + wire.blob(2, b"reply")
                 api.receive(wire.envelope(20, 9, 22, wire.blob(9, envelope)))
@@ -206,6 +226,95 @@ class QuickappBridgeTests(unittest.TestCase):
             bridge.tick()
             with self.assertRaisesRegex(ValueError, "generation changed"):
                 call("external-interconnect-poll")
+
+    def test_uninstall_without_terminal_retries_inventory_after_correlated_ack(self):
+        api = GuestAPI()
+        clock = MagicMock(return_value=0.0)
+        ops = GuestOperations(api, instance_id=str(uuid.uuid4()), profile_id=PROFILE, clock=clock)
+        operation = ops.start_uninstall(NAME, FINGERPRINT.hex(), expected_session_id=api.session,
+                                        expected_generation=api.generation, timeout=5)
+        uninstall = (1, 2, wire.uninstall_request(NAME, FINGERPRINT))
+        readback = (1, 2, wire.inventory_request("quickapp"))
+        api.ack("unrelated")
+        api.receive(inventory())
+        clock.return_value = .5
+        ops.tick()
+        self.assertEqual(api.sent, [uninstall])
+        api.ack(f"{api.generation}:1")
+        ops.tick()
+        clock.return_value = .75
+        ops.tick()
+        self.assertEqual(api.sent, [uninstall, readback])
+        api.receive(inventory((NAME, 17, FINGERPRINT)))
+        ops.tick()
+        self.assertEqual(ops.operation_status(operation)["state"], "running")
+        clock.return_value = 1.75
+        ops.tick()
+        self.assertEqual(api.sent, [uninstall, readback, readback])
+        api.receive(inventory((OTHER, 5, b"other")))
+        ops.tick()
+        complete = ops.operation_status(operation)
+        self.assertEqual(complete["phase"], "uninstall-inventory-confirmed")
+        self.assertTrue(complete["receipt"]["guestUninstallVerified"])
+        self.assertFalse(complete["receipt"]["installerTerminalObserved"])
+        self.assertEqual(complete["receipt"]["inventoryReadbacks"], 2)
+
+    def test_uninstall_terminal_still_requires_inventory_confirming_absence(self):
+        api = GuestAPI()
+        clock = MagicMock(return_value=0.0)
+        ops = GuestOperations(api, instance_id=str(uuid.uuid4()), profile_id=PROFILE, clock=clock)
+        operation = ops.start_uninstall(NAME, FINGERPRINT.hex(), expected_session_id=api.session,
+                                        expected_generation=api.generation, timeout=5)
+        api.receive(wire.envelope(20, 3, 22, wire.blob(5, wire.blob(1, OTHER))))
+        ops.tick()
+        self.assertEqual(len(api.sent), 1)
+        api.receive(wire.envelope(20, 3, 22, wire.blob(5, wire.blob(1, NAME))))
+        api.ack(f"{api.generation}:1")
+        ops.tick()
+        self.assertEqual(api.sent[-1], (1, 2, wire.inventory_request("quickapp")))
+        self.assertEqual(ops.operation_status(operation)["state"], "running")
+        api.receive(inventory((NAME, 17, FINGERPRINT)))
+        ops.tick()
+        clock.return_value = 5
+        ops.tick()
+        fail = ops.operation_status(operation)
+        self.assertEqual(fail["state"], "failed")
+        self.assertIn("remains in guest inventory", fail["error"])
+
+    def test_native_runtime_verifies_install_file_only_for_quickapp_install(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            endpoint = root / "peer.sock"
+            instance = str(uuid.uuid4())
+            arguments = dict(expected_session_id="fixture", expected_generation=3, operationID=str(uuid.uuid4()))
+            control = {"input_socket": str(root / "input.sock"), "virtual_peer": {
+                "schema": 1, "automaticConnect": False, "transport": "local-virtual-hci", "socket": str(endpoint)}}
+            adapter = SimpleNamespace(_stop_requested=False, _lock=threading.RLock(), _control=control,
+                                      _read_control=lambda: control, _runner_pid=os.getpid,
+                                      process=SimpleNamespace(poll=lambda: None), run=root, root=root,
+                                      plan={"profileID": PROFILE, "identity": {"instanceStorage": {"instanceID": instance}}})
+            with socket.socket(socket.AF_UNIX) as endpoint_file:
+                endpoint_file.bind(str(endpoint))
+                endpoint.chmod(0o600)
+                with patch.object(runtime_peer, "supports_peer", return_value=True), \
+                        patch.object(runtime_peer, "_inside_private", return_value=endpoint), \
+                        patch.object(runtime_peer, "_peer_identity", return_value=(os.getpid(), os.getuid())), \
+                        patch.object(runtime_peer.socket, "socket") as connection, \
+                        patch.object(runtime_packages, "verify_quickapp_readback") as verify:
+                    peer = connection.return_value.__enter__.return_value
+                    for kind in ("inventory", "quickapp-uninstall", "install"):
+                        with self.subTest(kind=kind):
+                            result = dict(kind=kind, state="completed", packageKind="quickapp")
+                            def reply(_size):
+                                submitted = json.loads(peer.sendall.call_args.args[0])
+                                return json.dumps(dict(schema=1, requestID=submitted["requestID"],
+                                                       ok=True, result=result)).encode() + b"\n"
+                            peer.recv.side_effect = reply
+                            self.assertEqual(runtime_peer.execute(adapter, "guest-operation", arguments), result)
+                            if kind == "install":
+                                verify.assert_called_once_with(root, result, profile_id=PROFILE, instance_id=instance)
+                            else:
+                                verify.assert_not_called()
 
     def test_existing_raw_external_control_requests_keep_their_shape(self):
         for command, arguments in (("external-open", {"connectionTimeoutSeconds": 25}),

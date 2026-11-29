@@ -145,6 +145,22 @@ def interconnect_request(package_name, fingerprint, content):
     return envelope(20, 8, 22, blob(9, message))
 
 
+def interconnect_status_query(payload, package_name, fingerprint):
+    if route(payload)[0] != (20, 6):
+        return False
+    app = body(payload, 20, 6, 22).message(5)
+    return (app.text(1), app.data(2, b'')) == (package_name, fingerprint)
+
+
+def interconnect_phone_ready(package_name, fingerprint):
+    # PhoneAppStatus uses ThirdpartyApp field 8. Its field 1 is AppBasicInfo
+    # (the same structure as the query's field 5), and enum 1 is connected.
+    if not is_package_name(package_name) or not 1 <= len(fingerprint) <= 64:
+        raise ValueError('Invalid interconnect status target')
+    basic = blob(1, package_name) + blob(2, fingerprint)
+    return envelope(20, 7, 22, blob(8, blob(1, basic) + integer(2, 1)))
+
+
 def interconnect_response(payload, package_name, fingerprint):
     identity, fields = route(payload)
     if identity != (20, 9):
@@ -195,7 +211,7 @@ def uninstall_request(identifier, fingerprint):
 
 
 def uninstall_response(payload):
-    body(payload, 20, 3, 22).message(5)
+    return body(payload, 20, 3, 22).message(5).text(1)
 
 
 def prepare_request(package):

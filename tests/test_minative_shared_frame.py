@@ -83,6 +83,13 @@ class AdapterFrameTests(unittest.TestCase):
             header, _ = self.frame(fmt, sequence=3)
             with self.assertRaises(minative.MError): self.adapter.read_frame(previous_header=header)
 
+    def test_runner_endpoint_can_disappear_before_reported_exit(self):
+        for error in (FileNotFoundError, ProcessLookupError):
+            with self.subTest(error=error), mock.patch.object(self.adapter, '_read_control', side_effect=error):
+                with self.assertRaises(minative.MError) as caught:
+                    self.adapter.read_frame()
+                self.assertEqual(caught.exception.code, 'frame_unavailable')
+
     def test_production_mirror_publishes_native_rgb888_unchanged(self):
         header, pixels = self.frame()
         output = self.root / 'published'

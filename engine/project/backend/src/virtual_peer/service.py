@@ -315,9 +315,11 @@ class PeerService:
                     raise ValueError('No completed guest readback for this target')
                 verify_saved_quickapp_readback(self.run, proof)
                 bridge = PackageBridge(self.central.api, proof)
-                # Discard messages emitted before the external owner took over.
+                # Announce the new owner even if the RPK queried phone status
+                # while the built-in operations still owned the business queue.
                 self.central.api.poll()
                 self.operations.close()
+                bridge.announce_ready()
                 self.external = bridge
                 return bridge.status()
             self.operations.close()

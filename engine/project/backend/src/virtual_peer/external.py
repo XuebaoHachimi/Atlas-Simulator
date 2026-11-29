@@ -50,6 +50,13 @@ class PackageBridge:
             raise ValueError('Stale or foreign interconnect route')
         self._ready()
 
+    def announce_ready(self):
+        self._ready()
+        # Readiness belongs to this authenticated package lease. Its transport
+        # ACK is internal; it cannot satisfy a caller's 20/8 send receipt.
+        self.api.submit(1, 2, wire.interconnect_phone_ready(self.package, self.fingerprint),
+                        expected_generation=self.generation)
+
     def send(self, package, generation, content):
         self._route(package, generation)
         if len(content) > self.max_payload:
@@ -75,9 +82,12 @@ class PackageBridge:
                     self.pending.remove(event.request_id)
                     item = {'kind': 'transportAck', 'operationID': event.request_id}
                 elif (event.kind, event.channel, event.opcode) == ('business_message', 1, 2):
-                    content = wire.interconnect_response(event.payload, self.package, self.fingerprint)
-                    if content is not None:
-                        item = {'kind': 'message', 'value': content.hex()}
+                    if wire.interconnect_status_query(event.payload, self.package, self.fingerprint):
+                        self.announce_ready()
+                    else:
+                        content = wire.interconnect_response(event.payload, self.package, self.fingerprint)
+                        if content is not None:
+                            item = {'kind': 'message', 'value': content.hex()}
                 if item is not None:
                     if len(self.events) >= 64:
                         raise ValueError('Interconnect receive queue full')

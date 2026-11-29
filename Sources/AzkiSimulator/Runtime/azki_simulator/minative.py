@@ -1555,7 +1555,13 @@ class MinativeAdapter:
         with self._lock:
             if self.process is None or self.process.poll() is not None or self._control is None:
                 raise MError("not_running", "Runner frame is not ready")
-            control = self._read_control()
+            try:
+                control = self._read_control()
+            except (FileNotFoundError, ProcessLookupError) as error:
+                # QEMU can exit and the runner can remove its endpoints
+                # before publishing the final result. Let its exit handling
+                # classify the stop instead of interrupting that writeback.
+                raise MError("frame_unavailable", "Runner frame endpoint is not available") from error
             width, height = self.plan["width"], self.plan["height"]
             # RGB565 cores retain a fixed-capacity buffer; RGB888 Q65 publishes
             # a compact buffer. Only the declared packed pixels are exported.

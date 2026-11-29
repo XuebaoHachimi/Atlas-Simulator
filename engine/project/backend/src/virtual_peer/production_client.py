@@ -157,8 +157,12 @@ class GuestOperations:
                           'packageKind': 'quickapp', 'inventoryKind': 'quickapp', 'started': self.clock()}
         self.deadline = self.clock() + timeout
         self.pages = set(); self.faces = {}; self.after_selection = False
+        self.uninstall_probe_at = None
+        self.uninstall_readbacks = 0
+        self.uninstall_terminal = False
+        self.uninstall_target_present = False
         try:
-            self._send(wire.uninstall_request(identifier, bytes.fromhex(fingerprint)))
+            self.uninstall_request_id = self._send(wire.uninstall_request(identifier, bytes.fromhex(fingerprint)))
         except (OSError, ValueError) as error:
             self._fail(error)
         return self.operation['operationID']
@@ -183,7 +187,7 @@ class GuestOperations:
 
     def _send(self, payload):
         self._require_identity()
-        self.api.submit(1, 2, payload, expected_generation=self.identity[1])
+        return self.api.submit(1, 2, payload, expected_generation=self.identity[1])
 
     def _inventory(self, cursor=0):
         if cursor in self.pages or len(self.pages) >= 16:
@@ -204,7 +208,14 @@ class GuestOperations:
 
     def _select_events(self, events):
         for event in events:
-            if event.kind == 'transport_ack': continue
+            if event.kind == 'transport_ack':
+                if (self.operation['phase'] == 'wait-uninstall-response'
+                        and event.request_id == self.uninstall_request_id
+                        and self.uninstall_probe_at is None):
+                    # P67/Q66 can accept 20/3 without a business terminal.
+                    # ACK schedules a read-only check, never proves removal.
+                    self.uninstall_probe_at = self.clock() + .25
+                continue
             if event.channel != 1: continue
             route, _ = wire.route(event.payload)
             phase = self.operation['phase']
@@ -230,13 +241,18 @@ class GuestOperations:
                                     'guestInventoryVerified': self.identity[2] == 'guest', 'guestInstalled': False}
                     return
                 if self.operation['kind'] == 'quickapp-uninstall':
-                    if self.operation['packageID'] in self.faces:
-                        raise ValueError('quickapp remains in guest inventory after uninstall')
+                    self.uninstall_target_present = self.operation['packageID'] in self.faces
+                    if self.uninstall_target_present:
+                        self.operation['phase'] = 'wait-uninstall-readback'
+                        self.uninstall_probe_at = self.clock() + 1
+                        continue
                     self.operation.update(state='completed', phase='uninstall-inventory-confirmed', finished=self.clock())
                     self.receipt = {'state': 'completed', 'operationID': self.operation['operationID'],
                                     'backendKind': self.identity[2], 'packageID': self.operation['packageID'],
                                     'packageKind': 'quickapp', 'inventoryKind': 'quickapp',
                                     'afterInventory': list(self.faces.values()),
+                                    'installerTerminalObserved': self.uninstall_terminal,
+                                    'inventoryReadbacks': self.uninstall_readbacks,
                                     'guestUninstallVerified': self.identity[2] == 'guest'}
                     return
                 target = self.faces.get(self.operation['packageID'])
@@ -261,10 +277,23 @@ class GuestOperations:
                     raise ValueError('guest rejected requested watchface selection')
                 self.after_selection = True; self.pages = set(); self.faces = {}
                 self.operation['phase'] = 'after-select-inventory'; self._inventory()
-            elif phase == 'wait-uninstall-response' and route == (20, 3):
-                wire.uninstall_response(event.payload)
-                self.pages = set(); self.faces = {}
-                self.operation['phase'] = 'after-uninstall-inventory'; self._inventory()
+            elif self.operation['kind'] == 'quickapp-uninstall' and route == (20, 3):
+                identifier = wire.uninstall_response(event.payload)
+                if identifier and identifier != self.operation['packageID']:
+                    continue
+                self.uninstall_terminal = True
+                if phase == 'wait-uninstall-response':
+                    self.uninstall_probe_at = self.clock()
+
+    def _uninstall_readback(self):
+        if (self.operation['phase'] not in ('wait-uninstall-response', 'wait-uninstall-readback')
+                or self.uninstall_probe_at is None or self.clock() < self.uninstall_probe_at):
+            return
+        self.uninstall_probe_at = None
+        self.uninstall_readbacks += 1
+        self.pages = set(); self.faces = {}
+        self.operation['phase'] = 'after-uninstall-inventory'
+        self._inventory()
 
     def tick(self):
         if not self.operation or self.operation['state'] != 'running':
@@ -298,9 +327,13 @@ class GuestOperations:
             else:
                 self._require_identity()
                 if self.clock() >= self.deadline:
+                    if self.operation['kind'] == 'quickapp-uninstall' and self.uninstall_target_present:
+                        raise TimeoutError('target quickapp remains in guest inventory after uninstall')
                     raise TimeoutError('guest operation deadline exceeded')
                 events = self.api.poll(); self._check_events(events, self.identity)
                 self._select_events(events)
+                if self.operation['kind'] == 'quickapp-uninstall':
+                    self._uninstall_readback()
         except (ValueError, OSError, TimeoutError) as error:
             self._fail(error)
         return self.status()
