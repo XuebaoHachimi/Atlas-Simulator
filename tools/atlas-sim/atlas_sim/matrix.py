@@ -1,17 +1,29 @@
-"""Parallel, independently reported Atlas Hub deployment verification."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+"""Serial Atlas Hub acceptance with exact firmware and host build identities."""
+import hashlib
 import json
 import os
+import shutil
 import re
 import time
 import uuid
 
 from . import AtlasError, Deadline, atomic_output, open_regular, path, private_dir, write_json
 from . import gestures, logs, packages, vision
+from .session import TMP_ROOT
 
 GEOMETRY = {"p67": (336, 480), "n67": (336, 480), "n66": (192, 490), "o66": (212, 520), "q66": (212, 520)}
-STEPS = {"pkg_install", "pkg_select", "pkg_list", "tap", "swipe", "screenshot", "wait_frame", "wait_log"}
+TARGETS = {
+    "p67": ("3.101.043", "519307675665e4866d722a8119a98589c397b614ac3294cb87bfc86de45756ec", 5, "861620000101"),
+    "n67": ("3.1.175", "4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b", 6, "861620000102"),
+    "n66": ("3.1.32", "9c02dab4020b2cc9666ee7d34cf27d311b76aadcec519a38361bbcbd94c53264", 8, "861620000103"),
+    "o66": ("3.1.28", "fb726472416e99ba11d1c20ce8f0d4f0831a6e9a673d63bb5918e2c3921d8845", 9, "861620000104"),
+    "q66": ("4.100.139", "31ce82257f7c127950dc5070b86316730cf468a41f0d004559e41e7d923b2c74", 10, "861620000105"),
+}
+MIN_FREE = 4 << 30
+ROW_RESERVE = 2 << 30
+STEPS = {"guest_pair", "pkg_install", "pkg_select", "pkg_list", "tap", "swipe", "screenshot", "wait_frame", "wait_log"}
 _FIELDS = {
+    "guest_pair": (set(), {"confirm", "settle"}),
     "pkg_install": ({"file"}, {"select", "identifier"}),
     "pkg_select": ({"identifier"}, set()),
     "pkg_list": (set(), {"kind"}),
@@ -32,6 +44,12 @@ def _check_step(step, base):
     if not need <= keys <= need | optional or type(step.get("required", True)) is not bool:
         raise AtlasError("invalid_recipe", f"Invalid {action} arguments: {sorted(keys)}", exit_code=2)
     Deadline(step.get("timeout", 60))
+    if "confirm" in step:
+        point = step["confirm"]
+        if type(point) is not list or len(point) != 2 or any(type(value) is not int or value < 0 for value in point):
+            raise AtlasError("invalid_recipe", "guest_pair.confirm must contain two pixel coordinates")
+    if "settle" in step and (type(step["settle"]) is not int or not 0 <= step["settle"] < step.get("timeout", 60)):
+        raise AtlasError("invalid_recipe", "guest_pair.settle must be shorter than the step timeout")
     for key in ("select", "pct", "mask", "changed"):
         if key in step and type(step[key]) is not bool:
             raise AtlasError("invalid_recipe", f"{action}.{key} must be boolean", exit_code=2)
@@ -53,6 +71,14 @@ def _check_step(step, base):
     return step
 
 
+def _engine_storage(env):
+    storage = env.module("instance_storage")
+    engine = env.module("bundled_runtime")._manifest(env.engine)
+    manifest = engine["manifest"]
+    core_hash = engine["files"][manifest["entrypoints"]["qemu"]]["sha256"]
+    return storage, core_hash, storage.checked_capabilities(manifest, core_hash)
+
+
 def _warm_storage(simulator, profiles):
     """Prepare the Runtime's shared directory and one erased template per size."""
     env = simulator.env
@@ -62,15 +88,9 @@ def _warm_storage(simulator, profiles):
             directory.mkdir(mode=0o700, exist_ok=True)
             with private_dir(directory):
                 pass
-        storage = env.module("instance_storage")
+        storage, core_hash, capabilities = _engine_storage(env)
         if not storage.clonefile_supported(env.library):
             return
-        engine = env.module("bundled_runtime")._manifest(env.engine)
-        manifest = engine["manifest"]
-        core_hash = engine["files"][manifest["entrypoints"]["qemu"]]["sha256"]
-        capabilities = storage.checked_capabilities(manifest, core_hash)
-        if "nandPersistence" not in capabilities:
-            raise AtlasError("matrix_storage", "Runtime lacks persistent NAND support")
         minative = env.module("minative")
         sizes = set()
         for resolved in profiles:
@@ -85,12 +105,73 @@ def _warm_storage(simulator, profiles):
             storage.erased_template(env.library, size)
 
 
+def _disk_space(library, output, *, reserve=0):
+    free = {"library": shutil.disk_usage(library).free, "output": shutil.disk_usage(output).free,
+            "working": shutil.disk_usage(TMP_ROOT).free}
+    if min(free.values()) <= MIN_FREE + reserve:
+        raise AtlasError("matrix_disk_space", "Insufficient space above the 4 GiB free-space floor",
+                         freeBytes=free, minimumBytes=MIN_FREE, reserveBytes=reserve)
+    return free
+
+
+def _sha256(source, limit):
+    with os.fdopen(open_regular(source, owned=False), "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if not 1 <= size <= limit:
+            raise AtlasError("profile_mismatch", f"Invalid byte count for {source}")
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+        return digest.hexdigest()
+
+
+def _exact_row(row, resolved):
+    firmware, digest, build, _ = TARGETS[row["model"]]
+    expected = {"firmware": firmware, "ap_sha256": digest, "build_id": build}
+    ap = resolved["assets"]["ap"]
+    if (any(row.get(key) != value for key, value in expected.items())
+            or type(row.get("build_id")) is not int
+            or resolved["profileID"] != row["profile"]
+            or resolved["recipe"].get("version") != firmware
+            or resolved["recipe"]["ap"].get("sha256") != digest
+            or ap.get("sha256") != digest
+            or _sha256(path(ap["path"]), 64 << 20) != digest):
+        raise AtlasError("profile_mismatch", f"Expected Atlas Hub {row['model']} {firmware}, AP {digest}, host build {build}")
+
+
+def _read_metadata(source):
+    with os.fdopen(open_regular(source, owned=False), "rb") as stream:
+        raw = stream.read((1 << 20) + 1)
+    if len(raw) > 1 << 20:
+        raise AtlasError("invalid_recipe", f"Host metadata exceeds 1 MiB: {source}")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise AtlasError("invalid_recipe", f"Host metadata must be an object: {source}")
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def _check_host(row, source, inspected, base):
+    firmware, digest, build, face = TARGETS[row["model"]]
+    config, config_digest = _read_metadata(base / row["host_profile"])
+    manifest, _ = _read_metadata(base / row["host_manifest"])
+    expected = {"model_id": row["model"], "firmware": firmware, "ap_sha256": digest,
+                "build_id": build, "face_id": face}
+    if (any(config.get(key) != value for key, value in expected.items())
+            or type(config.get("build_id")) is not int
+            or manifest.get("target") != row["model"] or manifest.get("faceId") != face
+            or manifest.get("profile_sha256") != config_digest
+            or inspected.get("metadata", {}).get("faceID") != face
+            or manifest["artifacts"]["manager"]["sha256"] != inspected.get("sha256")
+            or inspected.get("bytes") != manifest["artifacts"]["manager"]["bytes"]):
+        raise AtlasError("host_build_mismatch", f"Manager {source} does not match {row['model']} host build {build}")
+
+
 def preflight(simulator, recipe):
     recipe = path(recipe)
     config = json.loads(recipe.read_text())
-    if (not isinstance(config, dict) or config.get("version") != 1
+    if (not isinstance(config, dict) or config.get("version") != 2
             or not isinstance(config.get("devices"), list) or len(config["devices"]) != len(GEOMETRY)):
-        raise AtlasError("invalid_recipe", "Expected a version 1 recipe with exactly five devices", exit_code=2)
+        raise AtlasError("invalid_recipe", "Expected a version 2 recipe with exactly five devices", exit_code=2)
     env = simulator.env
     doctor = env.doctor()
     if any(not available for name, available in doctor["checks"].items() if name != "library"):
@@ -102,6 +183,9 @@ def preflight(simulator, recipe):
     runtime = library.get("runtime", {})
     if runtime.get("ready") is not True:
         raise AtlasError("matrix_environment", "Runtime did not validate the shared library and engine", runtime=runtime)
+    _, _, capabilities = _engine_storage(env)
+    if any(key not in capabilities for key in ("nandPersistence", "norPersistence", "virtualPeer")):
+        raise AtlasError("matrix_storage", "Engine lacks persistent NAND/NOR or virtual Bluetooth")
     module = env.module("firmware_catalog")
     catalog = module.FirmwareCatalog(env.engine.parent / "Firmware", env.library,
                                      distribution="public" if runtime.get("profile") == "public" else "local")
@@ -125,13 +209,27 @@ def preflight(simulator, recipe):
                                or (model == "q66" and actual == "q66")))
             if not matching_model or (item.get("width"), item.get("height")) != GEOMETRY[model]:
                 raise AtlasError("profile_mismatch", f"{profile} cannot represent {model}")
+            _exact_row(row, resolved)
+            for capability in ("norPersistence", "virtualPeer"):
+                declaration = capabilities[capability]["profiles"].get(profile) or {}
+                if declaration.get("apSHA256") != row["ap_sha256"]:
+                    raise AtlasError("matrix_storage", f"Engine {capability} has no exact AP match for {profile}")
             steps = row.get("steps")
             if not isinstance(steps, list) or not steps:
                 raise AtlasError("invalid_recipe", "Device requires at least one business step")
             row["steps"] = [_check_step(step, recipe.parent) for step in steps]
+            installs = 0
             for step in row["steps"]:
+                if step["action"] == "guest_pair" and "confirm" in step:
+                    if any(pixel >= limit for pixel, limit in zip(step["confirm"], GEOMETRY[model])):
+                        raise AtlasError("invalid_recipe", f"Pairing confirmation for {model} is outside its display")
                 if step["action"] == "pkg_install":
-                    packages.inspect(env, step["file"], profile)
+                    report = packages.inspect(env, step["file"], profile)
+                    if report.get("format") == "watchface_bin_candidate":
+                        _check_host(row, step["file"], report, recipe.parent)
+                        installs += 1
+            if installs != 1:
+                raise AtlasError("invalid_recipe", f"{model} requires exactly one verified Atlas Hub manager BIN")
             for key, default in (("timeout", 240), ("boot_timeout", 100), ("cleanup_timeout", 60)):
                 Deadline(row.get(key, config.get(key, default)))
             resolved_profiles.append(resolved)
@@ -141,7 +239,7 @@ def preflight(simulator, recipe):
                            "code": getattr(error, "code", "preflight_failed"), "message": str(error)})
     if errors:
         raise AtlasError("matrix_preflight", "Matrix preflight failed; no instances were launched", failures=errors)
-    _warm_storage(simulator, resolved_profiles)
+    config["resolved_profiles"] = resolved_profiles
     return config
 
 
@@ -150,6 +248,22 @@ def _action(simulator, instance, step, timeout, output):
     env = simulator.env
     kwargs = {key: value for key, value in step.items() if key not in {"action", "required", "timeout"}}
     action = step["action"]
+    if action == "guest_pair":
+        point = kwargs.get("confirm")
+        deadline = Deadline(timeout)
+        if kwargs.get("settle"):
+            deadline.pause(kwargs["settle"])
+        confirm = (lambda: gestures.tap(client, *point, timeout=min(10, deadline.check()))) if point else None
+        try:
+            return packages.connect(client, timeout=deadline.check(), confirm=confirm)
+        except AtlasError as error:
+            receipt = error.details.get("receipt") or {}
+            if receipt.get("failurePhase") != "gatt" or receipt.get("failureCode") != "gatt_timeout":
+                raise
+            # The guest may have advertised before its business service was
+            # ready. This retry is limited to discovery, before any BindInfo.
+            deadline.pause(1)
+            return packages.connect(client, timeout=deadline.check(), confirm=confirm)
     if action == "pkg_install":
         source = kwargs.pop("file")
         result = packages.install(env, client, source, timeout=timeout, **kwargs)
@@ -178,7 +292,8 @@ def _error(exception):
 def _row(simulator, config, device, directory, run_id):
     model = device["model"]
     name = "matrix-" + run_id + "-" + model
-    result = {"model": model, "profile": device["profile"], "alias": name, "steps": []}
+    result = {key: device[key] for key in ("model", "profile", "firmware", "ap_sha256", "build_id")}
+    result.update(alias=name, steps=[], reclaimed=True)
     directory.mkdir(mode=0o700)
 
     def step(label, call, required=True):
@@ -198,8 +313,10 @@ def _row(simulator, config, device, directory, run_id):
     deadline = Deadline(option("timeout", 240))
     created = False
     try:
-        instance = simulator.registry.create(name, device["profile"])
+        result["freeBeforeBytes"] = _disk_space(simulator.env.library, directory, reserve=ROW_RESERVE)
+        instance = simulator.instances.create(name, device["profile"], sync=False)
         created = True
+        result["reclaimed"] = False
         result["instance_id"] = instance["uuid"]
         booted = step("up", lambda: simulator.up(name, timeout=min(deadline.check(), option("boot_timeout", 100))))
         if booted:
@@ -222,11 +339,14 @@ def _row(simulator, config, device, directory, run_id):
     except Exception as error:
         result["steps"].append({"step": "orchestration", "required": True, **_error(error)})
     finally:
-        if created and name in simulator.registry.read()["sessions"]:
-            step("stop_commit", lambda: _cleanup(simulator, name, directory, option("cleanup_timeout", 60)))
-        elif created:
-            result["steps"].append({"step": "stop_commit", "required": False, "ok": True,
-                                    "receipt": {"status": "not_started"}})
+        if created:
+            if name in simulator.registry.read()["sessions"]:
+                step("stop_commit", lambda: _cleanup(simulator, name, directory, option("cleanup_timeout", 60)))
+                if name in simulator.registry.read()["sessions"]:
+                    step("stop_discard", lambda: simulator.down(name, discard=True, timeout=option("cleanup_timeout", 60)))
+            result["reclaimed"] = step("reclaim_instance", lambda: _reclaim(simulator, name, result["instance_id"]))
+        disk_after = step("disk_space", lambda: _disk_space(simulator.env.library, directory))
+        result["diskVerified"] = "freeBeforeBytes" in result and disk_after
         result["ok"] = all(item["ok"] for item in result["steps"] if item["required"])
         write_json(directory / "device.json", result)
     return result
@@ -241,16 +361,37 @@ def _control(simulator, name, model, deadline):
 
 
 def _cleanup(simulator, name, directory, timeout):
-    result = simulator.down(name, commit=True, export_logs=directory / "logs", timeout=timeout)
+    deadline = Deadline(timeout)
+    try:
+        result = simulator.down(name, commit=True, export_logs=directory / "logs", timeout=deadline.check())
+    except AtlasError as error:
+        if error.code != "bundled_input_error" or error.details.get("cleanup") != "reaped":
+            raise
+        # An APFS writeback can settle after the first post-exit hash. Retry
+        # the same retained transaction once, preserving its original evidence.
+        result = simulator.down(name, commit=True, export_logs=directory / "logs", timeout=deadline.check())
+    if result.get("status") == "not_started":
+        return result
     if result.get("committed") is not True or result.get("cleanup") != "reaped":
         raise AtlasError("cleanup_unverified", "Stop/commit receipt did not pass", receipt=result)
     return result
 
 
-def _report(directory, config, rows, issue=None):
-    value = {"ok": issue is None and all(row["ok"] for row in rows), "version": 1,
-             "status": "preflight_failed" if issue else "completed", "path": str(directory),
+def _reclaim(simulator, name, instance_id):
+    result = simulator.delete_instance(name)
+    if (result.get("status") != "deleted" or result.get("instance_id") != instance_id
+            or (simulator.env.library / "instances" / instance_id).exists()):
+        raise AtlasError("cleanup_unverified", "Matrix instance working files were not reclaimed", receipt=result)
+    return result
+
+
+def _report(directory, config, rows, issue=None, checked=None):
+    value = {"ok": issue is None and all(row["ok"] for row in rows), "version": 2,
+             "status": "preflight_failed" if issue else "preflight_passed" if checked is not None else "completed",
+             "path": str(directory),
              "recipe": str(config), "devices": rows}
+    if checked is not None:
+        value["preflight"] = checked
     if issue:
         value["preflight"] = issue
     write_json(directory / "summary.json", value)
@@ -258,6 +399,9 @@ def _report(directory, config, rows, issue=None):
     if issue:
         lines.append(issue["error"]["message"])
         lines.extend(f"- {item['model']} ({item['profile']}) {item['message']}" for item in issue.get("failures", []))
+    elif checked is not None:
+        lines += [f"- {row['model']} {row['firmware']} · build {row['build_id']} · `{row['ap_sha256']}`"
+                  for row in checked["devices"]]
     else:
         lines += ["| 机型 | 结果 | 步骤 |", "| --- | --- | --- |"]
         for row in rows:
@@ -270,29 +414,38 @@ def _report(directory, config, rows, issue=None):
     return value
 
 
-def run(simulator, recipe, output, *, jobs=3):
-    if type(jobs) is not int or not 1 <= jobs <= 5:
-        raise AtlasError("invalid_jobs", "Parallelism must be 1–5", exit_code=2)
+def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
+    if type(jobs) is not int or jobs != 1:
+        raise AtlasError("invalid_jobs", "Atlas Hub acceptance requires --jobs 1", exit_code=2)
     output = path(output)
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         raise AtlasError("matrix_output_exists", "Matrix output must be an empty directory")
-    try:
-        config = preflight(simulator, recipe)
-    except (AtlasError, OSError, ValueError, TypeError) as error:
-        return _report(output, recipe, [], _error(error))
-    completed = {}
-    run_id = uuid.uuid4().hex[:10]
-    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="atlas-matrix") as pool:
-        futures = {pool.submit(_row, simulator, config, row, output / row["model"], run_id): row["model"]
-                   for row in config["devices"]}
-        for future in as_completed(futures):
-            model = futures[future]
+    with simulator.registry.lock("matrix-run:" + str(simulator.env.library)):
+        try:
+            config = preflight(simulator, recipe)
+            free = _disk_space(simulator.env.library, output, reserve=ROW_RESERVE)
+            if preflight_only:
+                verified = [{key: row[key] for key in ("model", "profile", "firmware", "ap_sha256", "build_id")}
+                            for row in config["devices"]]
+                return _report(output, recipe, [], checked={"devices": verified, "freeBytes": free})
+            _warm_storage(simulator, config["resolved_profiles"])
+        except (AtlasError, OSError, ValueError, TypeError) as error:
+            return _report(output, recipe, [], _error(error))
+        rows = []
+        run_id = uuid.uuid4().hex[:10]
+        stop = False
+        for row in config["devices"]:
+            model = row["model"]
             try:
-                completed[model] = future.result()
+                if stop:
+                    raise AtlasError("matrix_blocked", "Prior row did not verify cleanup or free space")
+                result = _row(simulator, config, row, output / model, run_id)
+                stop = not (result["reclaimed"] and result["diskVerified"])
             except Exception as error:
-                completed[model] = {"model": model, **_error(error), "steps": []}
+                stop = True
+                result = {"model": model, **_error(error), "steps": []}
                 (output / model).mkdir(mode=0o700, exist_ok=True)
-                write_json(output / model / "device.json", completed[model])
-    rows = [completed[row["model"]] for row in config["devices"]]
+                write_json(output / model / "device.json", result)
+            rows.append(result)
     return _report(output, recipe, rows)

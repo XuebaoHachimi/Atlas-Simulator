@@ -151,7 +151,45 @@ def _report(format_name, metadata, size, sha256, profile_id):
     return {'schemaVersion': 1, 'status': 'inspected', 'profileID': profile_id,
             'format': format_name, 'bytes': size, 'sha256': sha256, 'metadata': metadata,
             'validation': 'install_identity', 'guestInstalled': False, 'signatureVerified': False,
-            'runtimeCompatibility': 'unverified', 'acceptanceAuthority': 'original-guest-installer'}
+            'runtimeCompatibility': 'unverified',
+            'acceptanceAuthority': ('original-guest-install-and-inventory' if format_name == 'rpk'
+                                    else 'original-guest-installer')}
+
+
+def verify_quickapp_readback(run_directory, operation, *, profile_id, instance_id):
+    """Independently verify the private receipt against the completed operation."""
+    receipt = operation.get('receipt') or {}
+    proof = receipt.get('readbackReceipt') or {}
+    operation_id = operation.get('operationID')
+    try:
+        valid_id = type(operation_id) is str and str(uuid.UUID(operation_id)) == operation_id
+    except ValueError:
+        valid_id = False
+    filename = f'quickapp-install-{operation_id}.json'
+    fingerprint = proof.get('actual_fingerprint')
+    _require(valid_id and proof.get('file') == filename and type(fingerprint) is str
+             and re.fullmatch(r'(?:[0-9a-f]{2}){1,64}', fingerprint)
+             and receipt.get('guestInstalled') is True and receipt.get('guestInstallerAccepted') is True
+             and proof.get('package_name') == receipt.get('sourcePackageID')
+             and type(proof.get('version_code')) is int and proof['version_code'] == receipt.get('packageVersion'),
+             'readback_unverified', '快应用库存回执缺失或与本次安装不匹配。')
+    expected = {'schema': 1, 'operationID': operation_id, 'profileID': profile_id,
+                'instanceID': instance_id, 'sessionID': receipt['sessionID'],
+                'generation': receipt['generation'], 'sourceSHA256': receipt['sourcePackageSHA256'],
+                'package_name': receipt['sourcePackageID'], 'version_code': receipt['packageVersion'],
+                'actual_fingerprint': fingerprint}
+    triplet = {key: expected[key] for key in ('package_name', 'version_code', 'actual_fingerprint')}
+    _require(receipt.get('inventoryReadback') == triplet,
+             'readback_unverified', '落盘回执与设备库存读回不一致。')
+    folder = _directory(run_directory)
+    try:
+        with os.fdopen(os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder), 'rb') as stream:
+            raw = _read_fd(stream.fileno(), MAX_METADATA, private=True)
+    finally:
+        os.close(folder)
+    _require(proof == {'file': filename, 'sha256': hashlib.sha256(raw).hexdigest(), **expected}
+             and _json(raw, MAX_METADATA) == expected,
+             'readback_unverified', '快应用库存回执与运行目录中的文件不匹配。')
 
 
 def _inspect_bytes(data, profile_id):

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from . import AtlasError, __version__
+from . import AtlasError, __version__, write_json
 from . import debug, gestures, logs, matrix, packages, params, snapshots, vision
 from .session import Simulator
 
@@ -137,10 +137,14 @@ def parser():
     item = entries.add_parser("list")
     item.add_argument("--kind", choices=("quickapp", "watchface"), default="watchface")
     timeout(item, 60)
+    item = entries.add_parser("connect")
+    item.add_argument("--confirm", type=int, nargs=2, metavar=("X", "Y"))
+    timeout(item, 90)
     item = entries.add_parser("install")
     item.add_argument("source")
     item.add_argument("--select", action="store_true")
     item.add_argument("--identifier")
+    item.add_argument("--receipt", help="Save the verified install receipt as JSON")
     timeout(item, 90)
     for name in ("select", "uninstall"):
         item = entries.add_parser(name)
@@ -148,6 +152,19 @@ def parser():
         if name == "uninstall":
             item.add_argument("--fingerprint")
         timeout(item, 60)
+
+    entries = group("interconnect", "Transfer messages for an installed RPK over virtual MiWear")
+    item = entries.add_parser("open")
+    item.add_argument("package")
+    item.add_argument("install_operation")
+    for name in ("status", "send", "poll", "close"):
+        item = entries.add_parser(name)
+        item.add_argument("bridge")
+        if name in ("send", "poll"):
+            item.add_argument("package")
+            item.add_argument("generation", type=int)
+        if name == "send":
+            item.add_argument("value", help="Message bytes in hexadecimal")
 
     entries = group("param", "Read or update typed instance or live parameters")
     for name in ("list", "set"):
@@ -178,7 +195,8 @@ def parser():
     item = group("matrix", "Run a five-model Atlas Hub acceptance recipe").add_parser("run")
     item.add_argument("recipe")
     item.add_argument("--output", "-o", required=True)
-    item.add_argument("--jobs", type=int, default=3)
+    item.add_argument("--jobs", type=int, default=1)
+    item.add_argument("--preflight-only", action="store_true")
     top.add_parser("mcp", help="Serve the SDK over stdio MCP")
     return root
 
@@ -222,7 +240,7 @@ def run(sim, args):
     if cmd == "detach":
         return sim.detach(target)
     if cmd == "matrix":
-        return matrix.run(sim, args.recipe, args.output, jobs=args.jobs)
+        return matrix.run(sim, args.recipe, args.output, jobs=args.jobs, preflight_only=args.preflight_only)
     if cmd == "mcp":
         from .mcp_server import serve
 
@@ -266,14 +284,31 @@ def run(sim, args):
         return getattr(gestures, cmd.replace("-", "_"))(client, **{
             key: value for key, value in vars(args).items() if key in keys})
     if cmd == "pkg":
+        if act == "connect":
+            confirm = (lambda: gestures.tap(client, *args.confirm, timeout=min(10, args.timeout))) if args.confirm else None
+            return packages.connect(client, timeout=args.timeout, confirm=confirm)
         if act == "install":
-            return packages.install(env, client, args.source, select=args.select, identifier=args.identifier,
-                                    timeout=args.timeout)
+            result = packages.install(env, client, args.source, select=args.select, identifier=args.identifier,
+                                      timeout=args.timeout)
+            if args.receipt:
+                write_json(Path(args.receipt).expanduser(), result["receipt"])
+            return result
         if act == "list":
             return packages.inventory(client, args.kind, timeout=args.timeout)
         if act == "select":
             return packages.select(client, args.identifier, timeout=args.timeout)
         return packages.uninstall(client, args.identifier, args.fingerprint, timeout=args.timeout)
+    if cmd == "interconnect":
+        if act == "open":
+            return client.request("external-open", {"packageName": args.package,
+                                                     "installOperationID": args.install_operation})
+        arguments = {"bridgeID": args.bridge}
+        if act in ("send", "poll"):
+            arguments.update(packageName=args.package, generation=args.generation)
+            if act == "send":
+                arguments["value"] = args.value
+            return client.request("external-interconnect-" + act, arguments)
+        return client.request("external-" + act, arguments)
     state = sim.status_for(item, getattr(args, "timeout", None))
     if cmd == "crash-report":
         return debug.crash_report(env, client, state, args.destination, elf=args.elf)

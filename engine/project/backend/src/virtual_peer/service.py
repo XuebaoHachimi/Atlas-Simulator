@@ -13,16 +13,22 @@ import threading
 import time
 
 from .auth_protocol import AuthenticationCentral
-from .external import ExternalCentral
+from .external import ExternalCentral, PackageBridge
 from .link import H4Link
 from .secure_link import SecureLinkController
 from .production_client import GuestOperations
 from .state import canonical_uuid, strict_json, validate_state, write_pending
-from .virtual_packages import load_staged
+from .virtual_packages import load_staged, save_quickapp_readback, verify_saved_quickapp_readback
+from . import wire
 
 COMMANDS = ('status','connect','inventory','install','watchface-select','quickapp-uninstall','operation-status')
 MAX_REQUEST = 2048
 MAX_RESPONSE = 65536
+CONFIRM_DURING_VERIFY = {
+    'miwear.watch.p67cn@3.101.043@a4ce85647786',
+    'miwear.watch.o66cn@3.1.28@03ac3e2b8325',
+    'miwear.watch.q66glt@4.100.139@a02b7af5959e',
+}
 
 
 class GuestClock:
@@ -81,11 +87,15 @@ def request(raw):
     if isinstance(cmd, str) and cmd.startswith('external-'):
         fields = {'external-open': set(), 'external-status': {'bridgeID'}, 'external-reconnect': {'bridgeID'},
                   'external-close': {'bridgeID'}, 'external-request': {'bridgeID','operation','key','value','offset','enabled'},
-                  'external-result': {'bridgeID','operationID'}}
+                  'external-result': {'bridgeID','operationID'},
+                  'external-interconnect-send': {'bridgeID','packageName','generation','value'},
+                  'external-interconnect-poll': {'bridgeID','packageName','generation'}}
         if cmd == 'external-open' and 'connectionTimeoutSeconds' in value:
             fields[cmd].add('connectionTimeoutSeconds')
             if type(value['connectionTimeoutSeconds']) is not int or not 1 <= value['connectionTimeoutSeconds'] <= 300:
                 raise ValueError('Connection timeout must be 1–300 seconds')
+        if cmd == 'external-open' and ('packageName' in value or 'installOperationID' in value):
+            fields[cmd].update(('packageName', 'installOperationID'))
         if cmd not in fields or set(value) != base | fields[cmd] or type(value.get('schema')) is not int or value.get('schema') != 1 or not canonical_uuid(value.get('requestID')):
             raise ValueError('Invalid external bridge request')
         if cmd != 'external-open' and not canonical_uuid(value['bridgeID']): raise ValueError('Invalid bridge identity')
@@ -93,6 +103,16 @@ def request(raw):
             if value['operation'] not in ('read','write','subscribe') or not isinstance(value['key'],str) or len(value['key']) > 16 or not isinstance(value['value'],str) or len(value['value']) > 1024 or type(value['offset']) is not int or not 0 <= value['offset'] <= 512 or type(value['enabled']) is not bool:
                 raise ValueError('Invalid external ATT request')
         if cmd == 'external-result' and not canonical_uuid(value['operationID']): raise ValueError('Invalid operation identity')
+        if 'packageName' in fields[cmd] and not wire.is_package_name(value['packageName']):
+            raise ValueError('Invalid interconnect package name')
+        if 'installOperationID' in fields[cmd] and not canonical_uuid(value['installOperationID']):
+            raise ValueError('Invalid installation operation identity')
+        if cmd.startswith('external-interconnect-'):
+            if type(value['generation']) is not int or not 0 <= value['generation'] < 2**53:
+                raise ValueError('Invalid interconnect generation')
+            if cmd.endswith('-send') and (type(value['value']) is not str or not 2 <= len(value['value']) <= 2*wire.INTERCONNECT_SEND_BYTES
+                    or len(value['value']) % 2 or any(c not in '0123456789abcdefABCDEF' for c in value['value'])):
+                raise ValueError('Invalid interconnect payload')
         return value
     extra = {'status':set(),'connect':set(),'inventory':{'kind'},
         'install':{'filename','sha256'},'watchface-select':{'identifier'},
@@ -146,7 +166,7 @@ class PeerService:
         self.central = self._central()
         self.protocol = H4Link(self.controller,self.central.consume,max_packets=None)
         self.central.link = self.protocol
-        self.operations = GuestOperations(self.central.api, instance_id=private_state['instanceID'],profile_id=private_state['profileID'],clock=self.clock)
+        self.operations = self._operations()
         self.hci_path = self.root/'hci.sock'
         self.peer_path = self.root/'peer.sock'
         self.selector = selectors.DefaultSelector()
@@ -179,6 +199,11 @@ class PeerService:
     def _central(self):
         return AuthenticationCentral(self.controller,self.private_state,self._confirmed,
                                      connection_timeout=self.connection_timeout)
+
+    def _operations(self):
+        return GuestOperations(self.central.api, instance_id=self.private_state['instanceID'],
+                               profile_id=self.private_state['profileID'], clock=self.clock,
+                               save_readback=lambda instance, receipt: save_quickapp_readback(self.run, instance, receipt))
 
     def _log(self, message):
         import time
@@ -240,7 +265,13 @@ class PeerService:
         result = self.operations.status()
         result['supportedOperations'] = list(COMMANDS)
         result['externalBridge'] = None if self.external is None else {'bridgeID':self.external.bridge_id,'state':self.external.state,'error':self.external.error}
+        central = self.central
+        early_confirmation = (central.profile['profileID'] in CONFIRM_DURING_VERIFY
+                              and not central.resumed and central.state == 'wait_auth'
+                              and central.auth_stage == 'app_verify')
         result.update(authPhase=self._phase(),physicalRadio=False,
+                      guestConfirmationPending=(self.external is None and self.controller.air is None
+                                                and (early_confirmation or central.state == 'wait_link_completion')),
                       connectAvailable=self.external is None and self.connection is not None and self.central.state in ('inactive','failed'),
                       authTimeoutSeconds=self.connection_timeout,
                       connectionTimeoutSeconds=self.connection_timeout)
@@ -274,6 +305,21 @@ class PeerService:
         if command == 'external-open':
             if self.external is not None: raise ValueError('External bridge already open')
             if self.connection is None: raise ValueError('Guest HCI transport is not ready')
+            if self.operations.operation and self.operations.operation['state'] == 'running':
+                raise ValueError('Guest installer or inventory still owns the connection')
+            if 'packageName' in value:
+                receipt = self.operations.last_receipt(value['installOperationID'])
+                proof = (receipt or {}).get('readbackReceipt')
+                if (not proof or receipt.get('state') != 'completed'
+                        or proof['package_name'] != value['packageName']):
+                    raise ValueError('No completed guest readback for this target')
+                verify_saved_quickapp_readback(self.run, proof)
+                bridge = PackageBridge(self.central.api, proof)
+                # Discard messages emitted before the external owner took over.
+                self.central.api.poll()
+                self.operations.close()
+                self.external = bridge
+                return bridge.status()
             self.operations.close()
             if self.controller.connected: self._send(self.controller.disconnect_local())
             self.central.business.invalidate(self.controller.generation)
@@ -287,6 +333,13 @@ class PeerService:
         bridge = self.external
         if bridge is None or value['bridgeID'] != bridge.bridge_id: raise ValueError('Stale external bridge')
         if command == 'external-status': return bridge.status()
+        if isinstance(bridge, PackageBridge):
+            if command == 'external-interconnect-send':
+                return bridge.send(value['packageName'], value['generation'], bytes.fromhex(value['value']))
+            if command == 'external-interconnect-poll':
+                return bridge.poll(value['packageName'], value['generation'])
+            if command != 'external-close':
+                raise ValueError('This bridge owns package messages only')
         if command == 'external-reconnect':
             self._save_external_bond()
             if self.controller.connected: self._send(self.controller.disconnect_local())
@@ -302,13 +355,13 @@ class PeerService:
             self.central = self._central()
             self.central.link = self.protocol
             self.protocol.on_l2cap = self.central.consume
-            self.operations = GuestOperations(self.central.api, instance_id=self.private_state['instanceID'], profile_id=self.private_state['profileID'], clock=self.clock)
+            self.operations = self._operations()
             self.external = None
             return {'closed':True}
         raise ValueError('Unknown external command')
 
     def _save_external_bond(self):
-        if self.external is None or self.external.smp.bond is None: return
+        if not isinstance(self.external, ExternalCentral) or self.external.smp.bond is None: return
         ltk, random, ediv = self.external.smp.bond
         bond = {'ltk':ltk.hex(), 'random':random.hex(), 'ediv':ediv}
         if self.private_state.get('guestLinkBond') == bond: return
@@ -344,7 +397,7 @@ class PeerService:
                 old.p256.close()
                 self.protocol.on_l2cap = self.central.consume
                 self.central.link = self.protocol
-                self.operations = GuestOperations(self.central.api,instance_id=self.private_state['instanceID'],profile_id=self.private_state['profileID'],clock=self.clock)
+                self.operations = self._operations()
             self.central.state = 'idle'; self.central.next_at = self.clock()
             return self.status()
         expected = dict(expected_session_id=value['sessionID'],expected_generation=value['generation'])
@@ -410,14 +463,15 @@ class PeerService:
                 now = time.monotonic()
                 guest_now = self.clock()
                 if self.connection:
-                    if self.external is not None:
+                    if isinstance(self.external, ExternalCentral):
                         self._send(self.external.tick(guest_now))
                         self._save_external_bond()
                     else:
                         self._send(self.central.tick(guest_now))
                         while self.central.auth_events:
                             self._log('auth ' + json.dumps(self.central.auth_events.popleft(), separators=(',', ':')))
-                        self.operations.tick()
+                        if self.external is None: self.operations.tick()
+                        else: self.external.tick()
                     phase = self._phase()
                     operation = self.operations.status()["operation"]
                     log_state = (phase, operation.get("kind") if operation else None, operation.get("phase") if operation else None, self.central.state, self.central.auth_stage, self.controller.generation)

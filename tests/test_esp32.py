@@ -93,8 +93,7 @@ class ESP32Tests(unittest.TestCase):
         plan = {'identity': {'runtimeCapabilities': {'nandPersistence': {}}}}
         with patch.object(esp32, 'read_ready', return_value={'mode': 'esp32'}), \
                 patch.object(instance_storage, '_firmware', return_value=firmware), \
-                patch.object(instance_storage, '_open_or_create', return_value=store), \
-                patch('azki_simulator.maintenance.reset_instance'):
+                patch.object(instance_storage, '_prepare_store', return_value=store):
             with self.assertRaisesRegex(ValueError, '另一种蓝牙方式'):
                 instance_storage.prepare_session_storage('/private/tmp/library', '/private/tmp/session',
                     '5a0bde5a-018d-42e1-baf5-ff1089944eda', plan, bluetooth_mode='esp32', esp32_ready_file='/unused')

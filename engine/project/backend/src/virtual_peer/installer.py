@@ -111,8 +111,8 @@ class InstallationClient:
         self.identity = None
         self.receipt = None
         self.tainted = None
-        # Optional research readback remains independent from product success.
-        # Production uses the standard original-guest installer terminal.
+        # Optional before/after acceptance checks for both package kinds.
+        # RPK completion always requires a post-terminal inventory readback.
         self.acceptance_readback = acceptance_readback
 
     def _status(self):
@@ -228,7 +228,7 @@ class InstallationClient:
         self.receipt['terminal'] = result
         self.receipt['guestInstallerAccepted'] = self.identity[2] == 'guest'
         self._event('matching-installer-terminal', code=result['code'])
-        if not self.acceptance_readback:
+        if not self.acceptance_readback and self.package.kind != 'quickapp':
             self.receipt['guestInstalled'] = self.identity[2] == 'guest'
             self.receipt['fixtureFlowCompleted'] = self.identity[2] == 'fixture'
             self.receipt['successAuthority'] = 'original-guest-installer-terminal'
@@ -264,7 +264,8 @@ class InstallationClient:
             if cursor:
                 self._request_inventory(when, cursor)
                 return
-            self.receipt[when + 'Inventory'] = list(inventory.values())
+            if kind == 'watchface' or self.acceptance_readback:
+                self.receipt[when + 'Inventory'] = list(inventory.values())
             self._event(when + '-inventory', count=len(inventory))
             if when == 'before':
                 if not self.acceptance_readback and kind == 'watchface':
@@ -283,6 +284,15 @@ class InstallationClient:
                 target = inventory.get(self.package.identifier)
                 if target is None or (kind == 'quickapp' and target['version'] != self.package.version):
                     raise ValueError('successful terminal is not confirmed by inventory identity/version')
+                if kind == 'quickapp':
+                    fingerprint = target.get('fingerprint')
+                    if not fingerprint:
+                        raise ValueError('target quickapp inventory entry has no actual fingerprint')
+                    self.receipt['inventoryReadback'] = {
+                        'package_name': target['id'], 'version_code': target['version'],
+                        'actual_fingerprint': fingerprint,
+                    }
+                self.receipt['successAuthority'] = 'original-guest-install-and-inventory'
                 for identifier, original in self.before.items():
                     if identifier != self.package.identifier:
                         remaining = inventory.get(identifier)
@@ -293,7 +303,7 @@ class InstallationClient:
                             raise ValueError('unrelated inventory entry changed during installation')
                 self.receipt['guestInstalled'] = self.identity[2] == 'guest'
                 self.receipt['fixtureFlowCompleted'] = self.identity[2] == 'fixture'
-                self.receipt['inventoryDeltaVerified'] = True
+                self.receipt['inventoryDeltaVerified'] = self.acceptance_readback
                 self.state = 'completed'
             return
         if self.state == 'wait_prepare' and route == ((20, 1) if kind == 'quickapp' else (4, 4)):

@@ -22,12 +22,13 @@ else:
 
 
 class GuestOperations:
-    def __init__(self, api, *, instance_id, profile_id, clock=time.monotonic):
+    def __init__(self, api, *, instance_id, profile_id, clock=time.monotonic, save_readback=None):
         if str(uuid.UUID(instance_id)) != instance_id:
             raise ValueError('production operations require a canonical instance')
         require_install_profile(profile_id)
         self.api, self.clock = api, clock
         self.instance_id, self.profile_id = instance_id, profile_id
+        self.save_readback = save_readback
         self.client = InstallationClient(api, clock)
         self.operation = None; self.receipt = None; self.identity = None; self.tainted = None
         self.idle_events = 0; self.idle_error = None
@@ -35,6 +36,7 @@ class GuestOperations:
     def status(self):
         status = self.api.status()
         operation = copy.deepcopy(self.operation)
+        quickapp_verified = bool(self.receipt and self.receipt.get('readbackReceipt'))
         if operation:
             operation['elapsedSeconds'] = round(operation.pop('finished', self.clock()) - operation.pop('started'), 3)
             if operation['kind'] == 'install' and operation['state'] == 'running':
@@ -51,8 +53,9 @@ class GuestOperations:
                 'supportedOperations': ['status', 'inventory', 'install', 'watchface-select', 'quickapp-uninstall', 'operation-status'],
                 'supportedInstallKinds': ['watchface', 'quickapp'],
                 'supportedInventoryKinds': ['watchface', 'quickapp'],
-                'verifiedInstallKinds': ['watchface'] if self.profile_id == DEFAULT_PROFILE else [],
-                'quickappGuestAcceptance': False}
+                'verifiedInstallKinds': ((['watchface'] if self.profile_id == DEFAULT_PROFILE else [])
+                                         + (['quickapp'] if quickapp_verified else [])),
+                'quickappGuestAcceptance': quickapp_verified}
 
     def operation_status(self, operation_id):
         if not self.operation or operation_id != self.operation['operationID']:
@@ -282,6 +285,11 @@ class GuestOperations:
                 if self.client.state in ('completed', 'failed'):
                     self.receipt = self.client.snapshot()
                     self.receipt['packageKind'] = self.operation['packageKind']
+                    if (self.client.state == 'completed' and self.receipt['packageKind'] == 'quickapp'
+                            and self.identity[2] == 'guest'):
+                        if self.save_readback is None:
+                            raise ValueError('Quickapp inventory receipt storage unavailable')
+                        self.receipt['readbackReceipt'] = self.save_readback(self.instance_id, self.receipt)
                     self.operation.update(state=self.client.state, phase=self.client.state, finished=self.clock())
                     self.operation.update(packageID=self.receipt['packageID'],packageSHA256=self.receipt['packageSHA256'])
                     if self.client.state == 'failed':

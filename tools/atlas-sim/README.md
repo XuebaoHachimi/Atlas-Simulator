@@ -70,8 +70,8 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 `--json` 可以放在命令前后。普通命令输出一个 JSON 对象，`logs -f --json` 输出逐行 JSON，`mcp` 输出 JSON-RPC。退出码为 `0` 成功或命令声明的已受理状态、`1` 运行/验收失败、`2` 参数错误、`3` 超时、`4` 设备操作结果未知、`130` 用户中断。
 
 - `accepted` 表示后台录制已启动。文件证据以 `record stop` 返回的 `completed` 为准。
-- `pkg install` 的完成证据为原生安装器回执 `guestInstallerAccepted: true`。 `--select` 先核对源包 ID 和 SHA-256，再激活回执给出的设备 ID，并核对该条目的 `current: true`。
-- 如果固件画面要求确认配对，认证会等待设备确认。冷启动时会等到 `connectAvailable: true` 后再发连接请求。完成的配对也需要传输就绪回执。
+- 表盘安装以原生安装器回执 `guestInstallerAccepted: true` 为准。 `--select` 会核对源包 ID 和 SHA-256，激活设备分配的 ID，再读回该条目的 `current: true`。
+- `pkg connect` 等待固件认证和传输就绪。`n67 3.1.175` 首次配对时，在模拟器画面点蓝色确认键。无界面自动化可传 `--confirm 249 435`，Q66 .139 使用 `--confirm 106 477`。CLI 仅在同一连接代次等待配对确认时点击一次。使用 `down --commit` 或 `reboot` 将配对状态和设备存储一并提交。
 - 遇到 `unknown_outcome` 时检查返回的 `operationID`（如有）及设备状态。SDK 不会重发设备写请求。暂存路径和 SHA-256 随未知安装结果返回。
 - `stopped_uncommitted` 表明进程组已经回收，工作存储仍待提交或诊断。查看 `transactionID` 和 `receipt`。
 
@@ -90,16 +90,49 @@ PY
 
 MCP 客户端将 `command` 指向 `bin/atlas-sim` 的绝对路径，`args` 配置为 `["mcp"]`。 `tools/list` 提供参数 schema。 `screenshot` 返回 PNG image content 和文件元数据。`logs` 返回日志文件位置、字节数、SHA-256 和最多 4096 字节的预览。错误的结构化文本与 CLI JSON 共用 SDK 状态。
 
+## 快应用安装读回与 interconnect
+
+先在内建链路安装应用，并保存回执。
+
+```sh
+"$SIM" -s band pkg connect --timeout 90 --json
+"$SIM" -s band pkg install ./app.rpk --receipt ./app-install.json --timeout 180 --json
+OP=$(jq -r .operationID ./app-install.json)
+PACKAGE=$(jq -r .readbackReceipt.package_name ./app-install.json)
+"$SIM" -s band interconnect open "$PACKAGE" "$OP" --json > ./app-bridge.json
+BRIDGE=$(jq -r .bridgeID ./app-bridge.json)
+GEN=$(jq -r .generation ./app-bridge.json)
+"$SIM" -s band interconnect send "$BRIDGE" "$PACKAGE" "$GEN" 0102 --json
+"$SIM" -s band interconnect poll "$BRIDGE" "$PACKAGE" "$GEN" --json
+"$SIM" -s band interconnect close "$BRIDGE" --json
+```
+
+RPK 安装器返回成功后，运行器查原固件的快应用库存，要求目标包名、版本和非空实际指纹。运行器先同步写入私有 `quickapp-install-<operationID>.json`，再报告完成。 `readbackReceipt` 含 `package_name`、`version_code`、`actual_fingerprint`、源文件 SHA-256、回执文件 SHA-256、实例和连接代次。回执文件使用去掉 `file`、`sha256` 后的字段，按键排序，写为紧凑 JSON 加换行。 `--receipt` 将安装证据保存到会话目录之外，停机清理后仍可审阅。
+
+从 `atlas-hub/tools/sim_e2e/miwear_sim_bridge.py` 对接时，可通过现有控制 socket 直接调用下表中的方法。用 `pkg install` 返回的操作 ID 立即调用 `external-open`。运行器要求目标 RPK 的已完成安装是当前代次最后一项内建业务操作，校验落盘回执后将 MiWear 业务队列交给外部桥。桥占用期间，内建安装和库存操作会被拒绝。关闭桥会释放并断开该代次，旧回执无法授权新连接。
+
+| 方法 | `arguments` 与结果 |
+| --- | --- |
+| `external-open` | `packageName`、`installOperationID` → `bridgeID`、`sessionID`、`generation`、`packageName`、`maxPayloadBytes`、`readbackReceipt`。 |
+| `external-status` | `bridgeID` → 桥状态、包名和连接代次。 |
+| `external-interconnect-send` | `bridgeID`、`packageName`、`generation`、`value`（十六进制，1–768 字节，上限同时受协商 MPS 约束）→ `operationID`。 |
+| `external-interconnect-poll` | `bridgeID`、`packageName`、`generation` → `event: null`、`{kind: "transportAck", operationID}` 或 `{kind: "message", value}`。每次最多取出一个事件。 |
+| `external-close` | `bridgeID` → `closed: true`。掉线后也可关闭失效的桥。 |
+
+运行器经虚拟 GATT 使用 MiWear 加密业务通道。发送为 `20/8`，携带目标包名、库存读回的指纹和内容。接收为 `20/9`，按包名路由，固件若回传指纹则同时核对。 `transportAck` 确认可传输，应用层应以自己的响应或序号确认业务完成。现有表盘管理器继续使用原生 `external-open`（无包名）与 `external-request` 的原始 ATT 转发。
+
 ## 五机型矩阵
 
-以 [recipes/atlas-hub-matrix.example.json](recipes/atlas-hub-matrix.example.json) 为模板。将每款表盘 BIN 放在配方指定的相对位置，填入已导入且与目标机型匹配的固件 profile。
+以 [recipes/atlas-hub-matrix.example.json](recipes/atlas-hub-matrix.example.json) 为模板。每行提供 Atlas Hub 的 `manager.bin`、和该 BIN 同批生成的 `manifest.json`，以及 `manifest.json` 引用的固件宿主 profile JSON。路径可写为配方相对路径或绝对路径。各行锁定 `p67 3.101.043`（build 5）、`n67 3.1.175`（6）、`n66 3.1.32`（8）、`o66 3.1.28`（9）和 `q66 4.100.139`（10）。Q66 模板使用该 AP 上可选的 `q66glt` 模拟硬件预设。
 
 ```sh
 "$SIM" matrix run ./tools/atlas-sim/recipes/atlas-hub-matrix.example.json \
-  --jobs 3 --output /tmp/atlas-hub-acceptance --json
+  --jobs 1 --preflight-only --output /tmp/atlas-hub-preflight --json
+"$SIM" matrix run ./tools/atlas-sim/recipes/atlas-hub-matrix.example.json \
+  --jobs 1 --output /tmp/atlas-hub-acceptance --json
 ```
 
-矩阵先校验共享 Engine/Library、五个 profile 和包路径，并在并发启动前准备共享目录和可克隆的擦除模板。旧的 `matrix <recipe>` 调用方式兼容。每台设备拥有独立 UUID 和短会话目录，分别检查控制、首帧、业务回执和存储提交。报告为 `summary.json`、`report.md` 和每台设备的 `device.json`。必需步骤失败时整体退出非零，其余设备继续。矩阵验证的是模拟器行为。
+预检重新计算五份 AP 的 SHA-256，并核实宿主 profile 的 build ID、表盘 ID、profile SHA-256 和生产清单中的 BIN SHA-256。 `--preflight-only` 到此结束。执行模式逐行创建独立实例，提交并归档后立即删除本轮实例。P67 在首帧后额外等待 90 秒再连接，给原固件完成冷启动。开跑前在 4 GiB 下限之上预留 2 GiB，每行回收后再次检查磁盘。回收或磁盘检查失败会阻止后续行启动。报告为 `summary.json`、`report.md` 和每行的 `device.json`。
 
 ## 离线单测
 

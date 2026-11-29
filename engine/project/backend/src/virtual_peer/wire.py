@@ -4,10 +4,18 @@ Field facts are read from the existing Studio Messages.swift/Mass.swift; no
 Bluetooth, account, credential, firmware mutation or installation occurs here.
 """
 import struct
+import re
 import zlib
 
 MAX_MESSAGE = 65535
 MAX_ITEMS = 256
+PACKAGE_NAME = re.compile(r'[A-Za-z0-9_]+(?:[.][A-Za-z0-9_]+)*')
+INTERCONNECT_SEND_BYTES = 768  # fits the existing 2048-byte JSON request with hex encoding
+INTERCONNECT_RECEIVE_BYTES = 16384
+
+
+def is_package_name(value):
+    return isinstance(value, str) and len(value) <= 128 and PACKAGE_NAME.fullmatch(value) is not None
 
 
 def varint(value):
@@ -127,6 +135,32 @@ def body(payload, kind, subtype, field):
     if fields.number(100) != 0:
         raise ValueError('guest business error code %d' % fields.number(100))
     return fields.message(field)
+
+
+def interconnect_request(package_name, fingerprint, content):
+    if (not is_package_name(package_name) or not 1 <= len(fingerprint) <= 64
+            or not 1 <= len(content) <= INTERCONNECT_SEND_BYTES):
+        raise ValueError('Invalid interconnect target or payload')
+    message = blob(1, blob(1, package_name) + blob(2, fingerprint)) + blob(2, content)
+    return envelope(20, 8, 22, blob(9, message))
+
+
+def interconnect_response(payload, package_name, fingerprint):
+    identity, fields = route(payload)
+    if identity != (20, 9):
+        return None
+    message = fields.message(22).message(9)
+    app = message.message(1)
+    if app.text(1) != package_name:
+        return None
+    # Some guest variants omit the reply fingerprint. If echoed, it must
+    # identify the installed version rather than another app instance.
+    if app.data(2, b'') not in (b'', fingerprint):
+        return None
+    content = message.data(2, b'')
+    if fields.number(100) != 0 or not 1 <= len(content) <= INTERCONNECT_RECEIVE_BYTES:
+        raise ValueError('Invalid interconnect response')
+    return content
 
 
 def inventory_request(kind, cursor=0):

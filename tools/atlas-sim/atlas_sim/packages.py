@@ -49,7 +49,7 @@ def _host_generation(client, deadline):
     return generation
 
 
-def _ready(client, deadline):
+def _ready(client, deadline, confirm=None):
     host_generation = _host_generation(client, deadline)
     state = _peer(client, "guest-status", deadline)
     peer_profile = state.get("profileID")
@@ -65,6 +65,15 @@ def _ready(client, deadline):
                 raise AtlasError("stale_generation", "Host session restarted during guest authentication")
             return bound
         phase = state.get("authPhase")
+        if confirm is not None and state.get("guestConfirmationPending") is True:
+            # Confirm only while the same guest is still waiting, after its
+            # UI has had time to render the button.
+            deadline.pause(1)
+            state = _peer(client, "guest-status", deadline)
+            if _binding(state) == bound and state.get("guestConfirmationPending") is True:
+                confirm()
+                confirm = None
+            continue
         if (not connect_sent and state.get("authenticated") is not True
                 and state.get("connectAvailable") is True
                 and phase in (None, "idle", "disconnected", "failed", "error")):
@@ -87,6 +96,15 @@ def _ready(client, deadline):
                 raise AtlasError("guest_auth_timeout", "Guest authentication did not become transport-ready",
                                  exit_code=3, receipt=state) from error
             raise
+
+
+def connect(client, *, timeout=90, confirm=None):
+    deadline = Deadline(timeout)
+    bound = _ready(client, deadline, confirm=confirm)
+    state = _peer(client, "guest-status", deadline)
+    if _binding(state) != bound or state.get("transportReady") is not True or state.get("authenticated") is not True:
+        raise AtlasError("stale_generation", "Guest link changed after authentication")
+    return state
 
 
 def _unknown(command, message, operation_id=None, **extra):
@@ -207,6 +225,17 @@ def install(env, client, source, *, select=False, identifier=None, timeout=90):
         receipt = result["receipt"]
         _require(result, receipt.get("guestInstallerAccepted") is True,
                  "Guest installer acceptance is unverified")
+        if receipt.get("packageKind") == "quickapp" or path(source).suffix.lower() == ".rpk":
+            readback = receipt.get("readbackReceipt")
+            _require(result, isinstance(readback, dict) and receipt.get("guestInstalled") is True
+                     and readback.get("operationID") == result["operationID"]
+                     and readback.get("sourceSHA256") == digest
+                     and readback.get("package_name") == receipt.get("sourcePackageID")
+                     and type(readback.get("version_code")) is int
+                     and readback["version_code"] == receipt.get("packageVersion")
+                     and isinstance(readback.get("actual_fingerprint"), str)
+                     and re.fullmatch(r"(?:[0-9a-f]{2}){1,64}", readback["actual_fingerprint"]) is not None,
+                     "Guest did not read back the installed quickapp and its actual fingerprint")
         result.update(sha256=digest, selected=False)
         if select:
             device_id = receipt.get("packageID")

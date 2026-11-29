@@ -28,7 +28,9 @@ COMMANDS = {"guest-status": "status", "guest-connect": "connect", "guest-invento
 EXTERNAL_FIELDS = {"external-open": set(), "external-status": {"bridgeID"},
                    "external-reconnect": {"bridgeID"},
                    "external-close": {"bridgeID"}, "external-result": {"bridgeID", "operationID"},
-                   "external-request": {"bridgeID", "operation", "key", "value", "offset", "enabled"}}
+                   "external-request": {"bridgeID", "operation", "key", "value", "offset", "enabled"},
+                   "external-interconnect-send": {"bridgeID", "packageName", "generation", "value"},
+                   "external-interconnect-poll": {"bridgeID", "packageName", "generation"}}
 COMMANDS.update({name: name for name in EXTERNAL_FIELDS})
 MODULE_NAMES = tuple(sorted(("__init__.py", "auth_crypto.py", "auth_protocol.py", "bind_info.py",
     "business_session.py", "central.py", "crypto.py", "external.py", "hci.py", "installer.py", "link.py",
@@ -119,11 +121,23 @@ def validate_arguments(command, arguments):
             timeout = arguments["connectionTimeoutSeconds"]
             if type(timeout) is not int or not 1 <= timeout <= 300:
                 raise MError("invalid_guest_operation", "连接超时须为 1–300 秒的整数")
+        if command == "external-open" and ("packageName" in arguments or "installOperationID" in arguments):
+            fields = fields | {"packageName", "installOperationID"}
         if set(arguments) != fields:
             raise MError("invalid_guest_operation", "蓝牙操作参数不匹配")
-        for key in ("bridgeID", "operationID"):
+        for key in ("bridgeID", "operationID", "installOperationID"):
             if key in arguments and not _uuid(arguments[key]):
                 raise MError("invalid_guest_operation", "蓝牙会话已失效")
+        if "packageName" in fields:
+            name = arguments["packageName"]
+            if type(name) is not str or len(name) > 128 or not re.fullmatch(r"[A-Za-z0-9_]+(?:[.][A-Za-z0-9_]+)*", name):
+                raise MError("invalid_guest_operation", "快应用包名无效")
+        if "generation" in fields and (type(arguments["generation"]) is not int or not 0 <= arguments["generation"] < 2**53):
+            raise MError("invalid_guest_operation", "蓝牙连接代次无效")
+        if command == "external-interconnect-send":
+            value = arguments["value"]
+            if type(value) is not str or not re.fullmatch(r"(?:[0-9a-fA-F]{2}){1,768}", value):
+                raise MError("invalid_guest_operation", "快应用消息须为 1–768 字节的十六进制数据")
         if command == "external-request":
             if (arguments["operation"] not in ("read", "write", "subscribe")
                     or type(arguments["key"]) is not str or not re.fullmatch(r"h[0-9]+", arguments["key"])
@@ -238,7 +252,8 @@ def execute(adapter, command, arguments):
     # Staging and peer IO must not hold the adapter's status/frame/lifecycle
     # lock. Bind the response to the captured process and private run instead.
     sent = False
-    mutation = command in ("guest-connect", "guest-install", "guest-select", "guest-inventory", "guest-uninstall")
+    mutation = command in ("guest-connect", "guest-install", "guest-select", "guest-inventory", "guest-uninstall",
+                           "external-interconnect-send")
     try:
         validate_control(control.get("virtual_peer"))
         path = _inside_private(control["virtual_peer"]["socket"], run / "tmp")
@@ -285,7 +300,16 @@ def execute(adapter, command, arguments):
             if received.count(b"\n") != 1 or not received.endswith(b"\n"):
                 raise MError("guest_protocol", "虚拟通信返回多条响应")
             check_current()
-            return _response(bytes(received[:-1]), request)
+            result = _response(bytes(received[:-1]), request)
+            if (command == "guest-operation" and result.get("state") == "completed"
+                    and result.get("packageKind") == "quickapp"):
+                from .virtual_packages import verify_quickapp_readback
+                try:
+                    binding = adapter.plan["identity"]["instanceStorage"]
+                    verify_quickapp_readback(run, result, profile_id=profile, instance_id=binding["instanceID"])
+                except (KeyError, OSError, ValueError) as error:
+                    raise MError("guest_protocol", "快应用安装库存回执无法核实") from error
+            return result
     except _PeerRejection:
         raise
     except (OSError, MError) as error:

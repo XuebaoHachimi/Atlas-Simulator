@@ -8,6 +8,91 @@ from collections import deque
 import struct
 import time
 import uuid
+from . import wire
+
+
+class PackageBridge:
+    """Exclusive owner of an already authenticated MiWear business queue."""
+    def __init__(self, api, proof):
+        self.api = api
+        self.bridge_id = str(uuid.uuid4())
+        self.package = proof['package_name']
+        self.fingerprint = bytes.fromhex(proof['actual_fingerprint'])
+        self.proof = proof
+        self.session_id = proof['sessionID']
+        self.generation = proof['generation']
+        self.state, self.error = 'ready', None
+        self.pending = set()
+        self.events = deque()
+        status = self._ready()
+        limit = wire.INTERCONNECT_SEND_BYTES
+        overhead = len(wire.interconnect_request(self.package, self.fingerprint, bytes(limit))) - limit
+        self.max_payload = max(0, min(limit, status.remote_mps - 2 - overhead))
+
+    def _ready(self):
+        status = self.api.status()
+        if (status.session_id, status.generation) != (self.session_id, self.generation):
+            self._fail('Guest connection generation changed')
+        if not status.authenticated or not status.transport_ready:
+            self._fail('Guest link is no longer authenticated')
+        if self.state != 'ready':
+            raise ValueError(self.error)
+        return status
+
+    def _fail(self, error):
+        if self.state == 'ready':
+            self.state, self.error = 'failed', error
+            self.pending.clear()
+            self.events.clear()
+
+    def _route(self, package, generation):
+        if package != self.package or generation != self.generation:
+            raise ValueError('Stale or foreign interconnect route')
+        self._ready()
+
+    def send(self, package, generation, content):
+        self._route(package, generation)
+        if len(content) > self.max_payload:
+            raise ValueError('Interconnect content exceeds the negotiated payload limit')
+        payload = wire.interconnect_request(self.package, self.fingerprint, content)
+        operation = self.api.submit(1, 2, payload, expected_generation=generation)
+        self.pending.add(operation)
+        return {**self._identity(), 'operationID': operation}
+
+    def poll(self, package, generation):
+        self._route(package, generation)
+        return {**self._identity(), 'event': self.events.popleft() if self.events else None}
+
+    def tick(self):
+        try:
+            self._ready()
+            for event in self.api.poll():
+                if ((event.session_id, event.generation) != (self.session_id, self.generation)
+                        or event.kind in ('disconnected', 'error')):
+                    raise ValueError('Guest link changed while routing interconnect messages')
+                item = None
+                if event.kind == 'transport_ack' and event.request_id in self.pending:
+                    self.pending.remove(event.request_id)
+                    item = {'kind': 'transportAck', 'operationID': event.request_id}
+                elif (event.kind, event.channel, event.opcode) == ('business_message', 1, 2):
+                    content = wire.interconnect_response(event.payload, self.package, self.fingerprint)
+                    if content is not None:
+                        item = {'kind': 'message', 'value': content.hex()}
+                if item is not None:
+                    if len(self.events) >= 64:
+                        raise ValueError('Interconnect receive queue full')
+                    self.events.append(item)
+        except ValueError as error:
+            self._fail(str(error))
+
+    def _identity(self):
+        return {'bridgeID': self.bridge_id, 'packageName': self.package,
+                'sessionID': self.session_id, 'generation': self.generation}
+
+    def status(self):
+        return {**self._identity(), 'state': self.state, 'error': self.error,
+                'mode': 'interconnect', 'maxPayloadBytes': self.max_payload,
+                'readbackReceipt': self.proof}
 
 HOST_SERVICES = {'1800', '1801', '00001800-0000-1000-8000-00805f9b34fb',
                  '00001801-0000-1000-8000-00805f9b34fb'}

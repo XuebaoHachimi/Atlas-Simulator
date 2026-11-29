@@ -1,18 +1,32 @@
 {
-  "version": 1,
-  "timeout": 240,
+  "version": 2,
+  "timeout": 360,
   "boot_timeout": 100,
   "cleanup_timeout": 60,
   "devices": [
     {
       "model": "p67",
       "profile": "miwear.watch.p67cn@3.101.043@a4ce85647786",
+      "firmware": "3.101.043",
+      "ap_sha256": "519307675665e4866d722a8119a98589c397b614ac3294cb87bfc86de45756ec",
+      "build_id": 5,
+      "host_profile": "artifacts/p67/profile.json",
+      "host_manifest": "artifacts/p67/manifest.json",
       "steps": [
         {
+          "action": "guest_pair",
+          "timeout": 185,
+          "settle": 90,
+          "confirm": [
+            253,
+            431
+          ]
+        },
+        {
           "action": "pkg_install",
-          "file": "artifacts/atlas-hub-p67.bin",
+          "file": "artifacts/p67/manager.bin",
           "select": true,
-          "timeout": 90
+          "timeout": 120
         },
         {
           "action": "pkg_list",
@@ -27,13 +41,26 @@
     },
     {
       "model": "n67",
-      "profile": "miwear.watch.n67cn@3.1.187@6d33afe20089",
+      "profile": "miwear.watch.n67cn@3.1.175@a8274e4cb29c",
+      "firmware": "3.1.175",
+      "ap_sha256": "4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b",
+      "build_id": 6,
+      "host_profile": "artifacts/n67/profile.json",
+      "host_manifest": "artifacts/n67/manifest.json",
       "steps": [
         {
+          "action": "guest_pair",
+          "timeout": 90,
+          "confirm": [
+            249,
+            435
+          ]
+        },
+        {
           "action": "pkg_install",
-          "file": "artifacts/atlas-hub-n67.bin",
+          "file": "artifacts/n67/manager.bin",
           "select": true,
-          "timeout": 90
+          "timeout": 120
         },
         {
           "action": "pkg_list",
@@ -49,12 +76,25 @@
     {
       "model": "n66",
       "profile": "miwear.watch.n66cn@3.1.32@489f20502ae2",
+      "firmware": "3.1.32",
+      "ap_sha256": "9c02dab4020b2cc9666ee7d34cf27d311b76aadcec519a38361bbcbd94c53264",
+      "build_id": 8,
+      "host_profile": "artifacts/n66/profile.json",
+      "host_manifest": "artifacts/n66/manifest.json",
       "steps": [
         {
+          "action": "guest_pair",
+          "timeout": 90,
+          "confirm": [
+            96,
+            443
+          ]
+        },
+        {
           "action": "pkg_install",
-          "file": "artifacts/atlas-hub-n66.bin",
+          "file": "artifacts/n66/manager.bin",
           "select": true,
-          "timeout": 90
+          "timeout": 120
         },
         {
           "action": "pkg_list",
@@ -70,12 +110,26 @@
     {
       "model": "o66",
       "profile": "miwear.watch.o66cn@3.1.28@03ac3e2b8325",
+      "firmware": "3.1.28",
+      "ap_sha256": "fb726472416e99ba11d1c20ce8f0d4f0831a6e9a673d63bb5918e2c3921d8845",
+      "build_id": 9,
+      "host_profile": "artifacts/o66/profile.json",
+      "host_manifest": "artifacts/o66/manifest.json",
       "steps": [
         {
+          "action": "guest_pair",
+          "timeout": 115,
+          "settle": 20,
+          "confirm": [
+            106,
+            474
+          ]
+        },
+        {
           "action": "pkg_install",
-          "file": "artifacts/atlas-hub-o66.bin",
+          "file": "artifacts/o66/manager.bin",
           "select": true,
-          "timeout": 90
+          "timeout": 120
         },
         {
           "action": "pkg_list",
@@ -90,13 +144,27 @@
     },
     {
       "model": "q66",
-      "profile": "q66@4.100.177",
+      "profile": "miwear.watch.q66glt@4.100.139@a02b7af5959e",
+      "firmware": "4.100.139",
+      "ap_sha256": "31ce82257f7c127950dc5070b86316730cf468a41f0d004559e41e7d923b2c74",
+      "build_id": 10,
+      "host_profile": "artifacts/q66/profile.json",
+      "host_manifest": "artifacts/q66/manifest.json",
       "steps": [
         {
+          "action": "guest_pair",
+          "timeout": 115,
+          "settle": 20,
+          "confirm": [
+            106,
+            477
+          ]
+        },
+        {
           "action": "pkg_install",
-          "file": "artifacts/atlas-hub-q66.bin",
+          "file": "artifacts/q66/manager.bin",
           "select": true,
-          "timeout": 90
+          "timeout": 120
         },
         {
           "action": "pkg_list",

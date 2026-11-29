@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-import threading
 import unittest
 from unittest.mock import MagicMock, patch
 import uuid
@@ -265,17 +264,22 @@ class MatrixMcpTests(unittest.TestCase):
         with fixture() as directory:
             root = Path(directory).resolve()
             sim = simulator_at(root)
-            rows = [{"model": model, "profile": "profile-" + model,
-                     "steps": [{"action": "tap", "x": 1, "y": 1}]} for model in matrix.GEOMETRY]
-            started = threading.Barrier(5)
-            cleaned = set()
-            lock = threading.Lock()
+            rows = [{"model": model, "profile": "miwear.watch." + model + "cn@1.0.0@0123456789ab",
+                     "firmware": firmware, "ap_sha256": digest, "build_id": build,
+                     "steps": [{"action": "tap", "x": 1, "y": 1}]}
+                    for model, (firmware, digest, build, _) in matrix.TARGETS.items()]
+            sim.env.library.mkdir(mode=0o700)
+            cleaned = []
 
             def up(name, **_):
+                self.assertFalse(sim.registry.read()["sessions"])
+                self.assertFalse(any((sim.env.library / "instances" / row).exists() for row in cleaned))
                 row = sim.registry.instance(name)
+                data = sim.env.library / "instances" / row["uuid"]
+                data.mkdir(mode=0o700, parents=True)
+                (data / "working-copy.bin").write_bytes(b"owned by matrix")
                 sim.registry.save_session({"alias": name, "phase": "running", "profile": row["profile"],
                                            "id": str(uuid.uuid4()), "instance_id": row["uuid"]})
-                started.wait(timeout=2)
                 return {"status": "started"}
 
             def do_action(_sim, name, *_args):
@@ -284,19 +288,24 @@ class MatrixMcpTests(unittest.TestCase):
                 return {"completed": True}
 
             def cleanup(_sim, name, *_args):
-                with lock:
-                    cleaned.add(name)
+                item = sim.registry.read()["sessions"][name]
+                cleaned.append(item["instance_id"])
+                sim.registry.remove_session(item)
                 return {"committed": True}
 
             sim.up = up
-            with patch("atlas_sim.matrix.preflight", return_value={"devices": rows}), \
+            with patch("atlas_sim.matrix.preflight", return_value={"devices": rows, "resolved_profiles": []}), \
+                 patch("atlas_sim.matrix._warm_storage"), \
+                 patch("atlas_sim.matrix.shutil.disk_usage", return_value=MagicMock(free=8 << 30)), \
                  patch("atlas_sim.matrix._control", return_value={"hostProcessRunning": True}), \
                  patch.object(sim, "client"), patch("atlas_sim.vision.wait_frame", return_value={"status": "non_black"}), \
                  patch("atlas_sim.matrix._action", side_effect=do_action), patch("atlas_sim.matrix._cleanup", side_effect=cleanup):
-                result = matrix.run(sim, root / "recipe", root / "out", jobs=5)
+                result = matrix.run(sim, root / "recipe", root / "out", jobs=1)
             self.assertFalse(result["ok"])
             self.assertEqual(len(cleaned), 5, result["devices"])
             self.assertEqual(len({row["instance_id"] for row in result["devices"]}), 5)
+            self.assertTrue(all(row["reclaimed"] and row["diskVerified"] for row in result["devices"]))
+            self.assertFalse(sim.registry.read()["instances"])
             self.assertEqual([row["model"] for row in result["devices"] if not row["ok"]], ["n66"])
             self.assertTrue((root / "out/report.md").is_file())
             self.assertTrue((root / "out/summary.json").is_file())
@@ -311,33 +320,79 @@ class MatrixMcpTests(unittest.TestCase):
             self.assertEqual(result["status"], "preflight_failed")
             self.assertTrue((root / "out/summary.json").exists())
 
-    def test_matrix_aliases_and_cold_storage_preflight_precede_worker_launch(self):
+    def test_matrix_stops_if_previous_row_did_not_reclaim_its_working_copy(self):
+        with fixture() as directory:
+            root = Path(directory).resolve()
+            sim = simulator_at(root)
+            rows = [{"model": model} for model in matrix.GEOMETRY]
+            with patch.object(matrix, "preflight", return_value={"devices": rows, "resolved_profiles": []}), \
+                 patch.object(matrix, "_warm_storage"), patch.object(matrix, "_disk_space"), \
+                 patch.object(matrix, "_row", return_value={"model": "p67", "ok": False, "reclaimed": False,
+                              "diskVerified": True, "steps": [{"step": "reclaim_instance", "ok": False}]}) as run_row:
+                result = matrix.run(sim, root / "recipe", root / "out", jobs=1)
+            run_row.assert_called_once()
+            self.assertFalse(result["ok"])
+            self.assertEqual([row["error"]["code"] for row in result["devices"][1:]], ["matrix_blocked"] * 4)
+            with self.assertRaisesRegex(AtlasError, "--jobs 1"):
+                matrix.run(sim, root / "recipe", root / "other", jobs=2)
+
+    def test_matrix_preflights_exact_ap_before_work_or_storage_warmup(self):
         for argv in (["matrix", "run", "recipe.json", "-o", "out"], ["matrix", "recipe.json", "-o", "out"]):
             parsed = cli.parser().parse_args(cli._global_options(argv))
             self.assertEqual((parsed.command, parsed.action, parsed.recipe), ("matrix", "run", "recipe.json"))
+            self.assertEqual(parsed.jobs, 1)
         with fixture() as directory:
             root = Path(directory).resolve()
             sim = simulator_at(root)
             self.assertFalse(sim.env.library.exists())
-            rows = [{"model": model, "profile": "profile-" + model,
-                     "steps": [{"action": "tap", "x": 1, "y": 1}]} for model in matrix.GEOMETRY]
+            targets = {}
+            rows = []
+            package = root / "manager.bin"
+            package.write_bytes(b"manager")
+            package_digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            ap_images = {}
+            for model, (firmware, _, build, face) in matrix.TARGETS.items():
+                ap = root / (model + ".ap")
+                ap.write_bytes(model.encode())
+                digest = hashlib.sha256(model.encode()).hexdigest()
+                targets[model] = firmware, digest, build, face
+                config = root / (model + "-profile.json")
+                manifest = root / (model + "-manifest.json")
+                write_json(config, dict(model_id=model, firmware=firmware, ap_sha256=digest, build_id=build, face_id=face))
+                write_json(manifest, {"target": model, "faceId": face,
+                    "profile_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),
+                    "artifacts": {"manager": {"sha256": package_digest, "bytes": 7}}})
+                profile = f"miwear.watch.{model}cn@{firmware}@0123456789ab"
+                rows.append(dict(model=model, profile=profile, firmware=firmware, ap_sha256=digest, build_id=build,
+                                 host_profile=config.name, host_manifest=manifest.name,
+                                 steps=[{"action": "pkg_install", "file": package.name}]))
+                ap_images[profile] = ap
             recipe = root / "recipe.json"
-            write_json(recipe, {"version": 1, "devices": rows})
+            write_json(recipe, {"version": 2, "devices": rows})
             catalog, storage, bundled = MagicMock(), MagicMock(), MagicMock()
             catalog.FirmwareCatalog.return_value = catalog
             catalog.imported_id.return_value = True
 
             def resolve(profile):
-                model = profile.removeprefix("profile-")
+                model = profile.removeprefix("miwear.watch.")[:3]
+                firmware, digest, _, _ = targets[model]
                 width, height = matrix.GEOMETRY[model]
                 return {"profileID": profile, "item": {"model": f"miwear.watch.{model}", "width": width, "height": height},
-                        "recipe": {"model": f"miwear.watch.{model}"}, "assets": {"ap": {"path": "/tmp/direct-ap"}}}
+                        "recipe": {"model": f"miwear.watch.{model}", "version": firmware, "ap": {"sha256": digest}},
+                        "assets": {"ap": {"path": str(ap_images[profile]), "sha256": digest}}}
+
+            def inspect(_env, _file, profile):
+                model = profile.removeprefix("miwear.watch.")[:3]
+                return {"format": "watchface_bin_candidate", "metadata": {"faceID": targets[model][3]},
+                        "bytes": 7, "sha256": package_digest}
 
             catalog.resolve_generic.side_effect = resolve
             bundled._manifest.return_value = {"manifest": {"entrypoints": {"qemu": "qemu"}},
                                               "files": {"qemu": {"sha256": "x"}}}
             storage.clonefile_supported.return_value = True
-            storage.checked_capabilities.return_value = {"nandPersistence": {"enabled": True}}
+            profile_caps = {"profiles": {row["profile"]: {"apSHA256": row["ap_sha256"]} for row in rows}}
+            storage.checked_capabilities.return_value = {"nandPersistence": {"enabled": True},
+                                                         "norPersistence": profile_caps, "virtualPeer": profile_caps}
             storage._firmware.return_value = MagicMock(images=[("data", 96), ("spare", 8), ("duplicate", 8)])
             storage.erased_template.side_effect = lambda library, size: (library / ".storage/erased" / str(size)).touch()
             modules = {"firmware_catalog": catalog, "instance_storage": storage,
@@ -346,13 +401,24 @@ class MatrixMcpTests(unittest.TestCase):
             def worker(_sim, config, row, output, run_id):
                 self.assertTrue((sim.env.library / "instances").is_dir())
                 self.assertEqual({p.name for p in (sim.env.library / ".storage/erased").iterdir()}, {"8", "96"})
-                return {"model": row["model"], "ok": True, "steps": [{"step": "mock", "ok": True}]}
+                return {"model": row["model"], "ok": True, "reclaimed": True, "diskVerified": True,
+                        "steps": [{"step": "mock", "ok": True}]}
 
             with patch.object(sim, "firmware", return_value={"runtime": {"ready": True}}), \
                  patch.object(Environment, "doctor", return_value={"checks": {"engine": True, "library": False}}), \
                  patch.object(Environment, "module", side_effect=modules.__getitem__), \
+                 patch.dict(matrix.TARGETS, targets), patch.object(packages, "inspect", side_effect=inspect), \
+                 patch("atlas_sim.matrix.shutil.disk_usage", return_value=MagicMock(free=8 << 30)), \
                  patch("atlas_sim.matrix._row", side_effect=worker) as workers:
-                result = matrix.run(sim, recipe, root / "out", jobs=5)
+                self.assertEqual(matrix.run(sim, recipe, root / "preflight", preflight_only=True)["status"], "preflight_passed")
+                workers.assert_not_called()
+                storage.erased_template.assert_not_called()
+                ap_images[rows[1]["profile"]].write_bytes(b"o67")
+                rejected = matrix.run(sim, recipe, root / "rejected")
+                self.assertEqual(rejected["preflight"]["failures"][0]["code"], "profile_mismatch")
+                workers.assert_not_called()
+                ap_images[rows[1]["profile"]].write_bytes(b"n67")
+                result = matrix.run(sim, recipe, root / "out", jobs=1)
             self.assertTrue(result["ok"], result)
             self.assertEqual(workers.call_count, 5)
             self.assertEqual(storage.erased_template.call_count, 2)

@@ -13,6 +13,7 @@ import sys
 from device_catalog import ROOT, digest, load_catalog, prepare_storage, select, zip_member_records
 
 BACKEND = ROOT/'backend'
+N67_175_AP = '4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b'
 
 
 def extract_p65_audio(package, records, directory):
@@ -172,8 +173,21 @@ def board_profile(profile, resource_bytes, storage_kind='romfs'):
             evidence=dict(nand_data=data[0],config=config[0],nv='BES header USER_SEC_SIZE + FACT_SEC_SIZE',
                           touch='N67 .187 table at file 0x6777d4: IRQ76/reset77; power52 at 0x0c0caf84; runtime I2C5=0x40063000',
                           panel='N67 .187 power sequence 0x0c0caef0 and accepted ID in 0x0c0df760; TE47 requires runtime verification'))
-        # The factory literal evidence above is specific to this AP. Other
-        # N67 versions retain diagnostics but receive no persistence descriptor.
+        if ap['sha256'] == N67_175_AP:
+            # .175 flash_config MTD entry at 0x567c28 and factory-address
+            # literals in the NV record routines establish both disjoint extents.
+            literals = (0x49bdb4, 0x49bea0, 0x49bf78)
+            if (hashlib.sha256(ap_data).hexdigest() != N67_175_AP
+                    or (config[0]['file_offset'], config[0]['start'], config[0]['count']) != (0x567c28, 992, 32)
+                    or (int(ap['build']['USER_SEC_SIZE'], 0), int(ap['build']['FACT_SEC_SIZE'], 0)) != (0x2000, 0x2000)
+                    or any(struct.unpack_from('<I', ap_data, at)[0] != 0x287fe000 for at in literals)):
+                raise ValueError('N67 .175 AP does not match the measured NOR configuration layout')
+            board['evidence']['nv'] = {'factoryAddress': 0x287fe000, 'factoryLiteralOffsets': literals,
+                                       'userBytes': 0x2000, 'factoryBytes': 0x2000}
+            board['evidence']['touch'] = 'N67 .175 stock guest accepted I2C5 touch during pairing'
+            board['evidence']['panel'] = 'N67 .175 stock guest rendered 336x480 boot and pairing frames'
+            return _attach_nor_geometry(board, profile, ap_data, 0x2000)
+        # Other N67 builds need their own AP-derived persistence descriptor.
         if profile['id'] == 'miwear.watch.n67cn@3.1.187@6d33afe20089':
             return _attach_nor_geometry(board, profile, ap_data, int(ap['build']['FACT_SEC_SIZE'], 0))
         return board

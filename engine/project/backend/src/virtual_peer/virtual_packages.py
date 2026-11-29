@@ -148,7 +148,9 @@ def _report(format_name, metadata, size, sha256, profile_id):
     return {'schemaVersion': 1, 'status': 'inspected', 'profileID': profile_id,
             'format': format_name, 'bytes': size, 'sha256': sha256, 'metadata': metadata,
             'validation': 'install_identity', 'guestInstalled': False, 'signatureVerified': False,
-            'runtimeCompatibility': 'unverified', 'acceptanceAuthority': 'original-guest-installer'}
+            'runtimeCompatibility': 'unverified',
+            'acceptanceAuthority': ('original-guest-install-and-inventory' if format_name == 'rpk'
+                                    else 'original-guest-installer')}
 
 
 def _inspect_bytes(data, profile_id):
@@ -245,6 +247,40 @@ def _write(folder, name, data):
             os.unlink(name, dir_fd=folder)
         raise
     finally: os.close(fd)
+
+
+def save_quickapp_readback(run_directory, instance_id, receipt):
+    """Publish the guest evidence before the installer releases its queue."""
+    operation_id = receipt['operationID']
+    if str(uuid.UUID(operation_id)) != operation_id:
+        raise ValueError('Invalid quickapp operation identity')
+    proof = {'schema': 1, 'operationID': operation_id, 'instanceID': instance_id,
+             'profileID': receipt['profile'], 'sessionID': receipt['sessionID'],
+             'generation': receipt['generation'], 'sourceSHA256': receipt['sourcePackageSHA256'],
+             **receipt['inventoryReadback']}
+    filename = f'quickapp-install-{operation_id}.json'
+    raw = json.dumps(proof, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+    folder = _directory(run_directory)
+    try:
+        _write(folder, filename, raw)
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+    return {'file': filename, 'sha256': hashlib.sha256(raw).hexdigest(), **proof}
+
+
+def verify_saved_quickapp_readback(run_directory, proof):
+    folder = _directory(run_directory)
+    try:
+        fd = os.open(proof['file'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        try:
+            raw = _read_fd(fd, MAX_METADATA, private=True)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(folder)
+    if hashlib.sha256(raw).hexdigest() != proof['sha256']:
+        raise ValueError('Saved quickapp readback changed before handoff')
 
 
 def stage_watchface(source_path, run_directory, *, profile_id, expected_source_sha256=None):

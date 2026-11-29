@@ -60,6 +60,8 @@ VIRTUAL_PROFILES = {
         ("9c02dab4020b2cc9666ee7d34cf27d311b76aadcec519a38361bbcbd94c53264", "miwear.watch.n66nfc"),
     "miwear.watch.n66tc@3.1.32@489f20502ae2":
         ("9c02dab4020b2cc9666ee7d34cf27d311b76aadcec519a38361bbcbd94c53264", "miwear.watch.n66tc"),
+    "miwear.watch.n67cn@3.1.175@a8274e4cb29c":
+        ("4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b", "miwear.watch.n67cn"),
     "miwear.watch.n67cn@3.1.187@6d33afe20089":
         ("acb9b0e867140f09c90747c0ada98f340e2edb540eb69b999c4b78adbc102595", "miwear.watch.n67cn"),
     "miwear.watch.o66cn@3.1.28@03ac3e2b8325":
@@ -1058,7 +1060,11 @@ class InstanceStorage:
             if success:
                 for fd in fds: os.fsync(fd)
                 metadata = _json(folder / "revision.json")
-                metadata.update({key: _initial_pin(folder / name) for name, _, key, _ in firmware.images if key is not None})
+                # APFS may publish the final timestamp of a just-cloned image
+                # during the first read. Rehash from byte zero under the
+                # transaction lock before publishing any revision metadata.
+                metadata.update({key: _initial_pin(folder / name, attempts=2)
+                                 for name, _, key, _ in firmware.images if key is not None})
                 if firmware.data_format == "xring-emmc":
                     metadata["committed"] = True
                 if VIRTUAL_SHA in pending:
@@ -1320,20 +1326,21 @@ def _open_or_create(root, model):
     return InstanceStorage(root)
 
 
-def _initial_pin(path, *, limit=MAX_DATA):
+def _initial_pin(path, *, limit=MAX_DATA, attempts=1):
     _private(path)
-    fd, info = _open_file(path, limit, private=True)
-    try:
-        digest = hashlib.sha256()
-        while chunk := os.read(fd, 1024 * 1024):
-            digest.update(chunk)
-        after = os.fstat(fd)
-        if (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+    for _ in range(attempts):
+        fd, info = _open_file(path, limit, private=True)
+        try:
+            digest = hashlib.sha256()
+            while chunk := os.read(fd, 1024 * 1024):
+                digest.update(chunk)
+            after = os.fstat(fd)
+            if (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) == (
                 after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-            raise ValueError("Instance image changed while hashing")
-        return digest.hexdigest()
-    finally:
-        os.close(fd)
+                return digest.hexdigest()
+        finally:
+            os.close(fd)
+    raise ValueError("Instance image changed while hashing")
 
 
 class SnapshotError(ValueError):

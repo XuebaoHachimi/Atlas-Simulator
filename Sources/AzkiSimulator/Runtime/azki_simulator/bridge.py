@@ -740,8 +740,7 @@ class SessionBridge:
                 return self.start()
             if command == "stop":
                 return self.stop()
-            if command in ("guest-status", "guest-connect", "guest-install", "guest-operation", "guest-inventory", "guest-select", "guest-uninstall",
-                           "external-open", "external-status", "external-request", "external-result", "external-close", "external-reconnect"):
+            if isinstance(command, str) and command.startswith(("guest-", "external-")):
                 from .virtual_peer import execute
                 return execute(getattr(self, "adapter", None), command, args)
             if command in ("pmu-adc-get", "pmu-adc-set"):

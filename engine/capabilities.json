@@ -34,6 +34,17 @@
         "apOffset": 1048576,
         "flashBytes": 8388608
       },
+      "miwear.watch.n67cn@3.1.175@a8274e4cb29c": {
+        "apSHA256": "4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b",
+        "apBytes": 7774696,
+        "offset": 8372224,
+        "bytes": 32768,
+        "factoryOffset": 8380416,
+        "apOffset": 524288,
+        "flashBytes": 8388608,
+        "configOffset": 507904,
+        "configBytes": 16384
+      },
       "miwear.watch.n67cn@3.1.187@6d33afe20089": {
         "apSHA256": "acb9b0e867140f09c90747c0ada98f340e2edb540eb69b999c4b78adbc102595",
         "apBytes": 7774864,
@@ -99,6 +110,15 @@
         "bytes": 2187264,
         "factoryOffset": 16515072
       },
+      "miwear.watch.q66glt@4.100.139@a02b7af5959e": {
+        "apSHA256": "31ce82257f7c127950dc5070b86316730cf468a41f0d004559e41e7d923b2c74",
+        "apBytes": 12304868,
+        "offset": 16482304,
+        "bytes": 294912,
+        "factoryOffset": 16515072,
+        "apOffset": 786432,
+        "flashBytes": 16777216
+      },
       "miwear.watch.q66glt@4.200.078@754da125b286": {
         "apSHA256": "bf36cc88905271e7f596b1de9b8c314e6a9737d5e36f8d67f60535f003ee229c",
         "apBytes": 11995124,
@@ -151,6 +171,9 @@
       "q66@4.100.177": {
         "apSHA256": "ff74c6f467529963b6afd40669437d8ec39a02e48c10d0893739847b3ba3dc2b"
       },
+      "miwear.watch.q66glt@4.100.139@a02b7af5959e": {
+        "apSHA256": "31ce82257f7c127950dc5070b86316730cf468a41f0d004559e41e7d923b2c74"
+      },
       "miwear.watch.q66glt@4.200.078@754da125b286": {
         "apSHA256": "bf36cc88905271e7f596b1de9b8c314e6a9737d5e36f8d67f60535f003ee229c"
       },
@@ -168,6 +191,9 @@
       },
       "miwear.watch.n66tc@3.1.32@489f20502ae2": {
         "apSHA256": "9c02dab4020b2cc9666ee7d34cf27d311b76aadcec519a38361bbcbd94c53264"
+      },
+      "miwear.watch.n67cn@3.1.175@a8274e4cb29c": {
+        "apSHA256": "4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b"
       },
       "miwear.watch.n67cn@3.1.187@6d33afe20089": {
         "apSHA256": "acb9b0e867140f09c90747c0ada98f340e2edb540eb69b999c4b78adbc102595"

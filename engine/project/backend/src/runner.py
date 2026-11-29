@@ -1004,10 +1004,6 @@ def main():
                     shutdown_phases.append({'phase':name,'elapsedSeconds':round(time.monotonic()-shutdown_start,6)})
                     (logdir/'shutdown-phases.json').write_text(json.dumps(shutdown_phases)+'\n')
                 shutdown_phase('begin')
-                if virtual_peer is not None:
-                    try: virtual_peer.close()
-                    except (OSError,RuntimeError): diagnostic_errors.append('Virtual peer shutdown failed')
-                    shutdown_phase('peer-closed')
                 if native_window is not None:
                     try:
                         native_window.close()
@@ -1066,6 +1062,12 @@ def main():
                                     proc.kill()
                                     proc.wait()
                 shutdown_phase('core-reaped')
+                # QEMU can still emit H4 traffic between SIGINT and QMP quit.
+                # Keep its receive endpoint available until the core exits.
+                if virtual_peer is not None:
+                    try: virtual_peer.close()
+                    except (OSError,RuntimeError): diagnostic_errors.append('Virtual peer shutdown failed')
+                    shutdown_phase('peer-closed')
                 if connection is not None:
                     try:
                         connection.close()

@@ -19,6 +19,8 @@ import uuid
 
 PROFILE = 'q66@4.100.177'
 AP_SHA256 = 'ff74c6f467529963b6afd40669437d8ec39a02e48c10d0893739847b3ba3dc2b'
+N67_175_PROFILE = 'miwear.watch.n67cn@3.1.175@a8274e4cb29c'
+N67_175_AP = '4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b'
 INPUT_NAME = 'virtual-peer-state.json'
 OUTPUT_NAME = 'virtual-peer-state.pending.json'
 
@@ -32,6 +34,7 @@ _PROFILE_ROWS = (
     ('miwear.watch.n66cn@3.1.32@489f20502ae2', '9c02dab4020b2cc9666ee7d34cf27d311b76aadcec519a38361bbcbd94c53264', 'miwear.watch.n66cn', 'legacy_factory8k_identity_encoding_unverified'),
     ('miwear.watch.n66nfc@3.1.32@489f20502ae2', '9c02dab4020b2cc9666ee7d34cf27d311b76aadcec519a38361bbcbd94c53264', 'miwear.watch.n66nfc', 'legacy_factory8k_identity_encoding_unverified'),
     ('miwear.watch.n66tc@3.1.32@489f20502ae2', '9c02dab4020b2cc9666ee7d34cf27d311b76aadcec519a38361bbcbd94c53264', 'miwear.watch.n66tc', 'legacy_factory8k_identity_encoding_unverified'),
+    (N67_175_PROFILE, N67_175_AP, 'miwear.watch.n67cn', None),
     ('miwear.watch.n67cn@3.1.187@6d33afe20089', 'acb9b0e867140f09c90747c0ada98f340e2edb540eb69b999c4b78adbc102595', 'miwear.watch.n67cn', 'n67_flash_config_identity_encoding_unverified'),
     ('miwear.watch.o66cn@3.1.28@03ac3e2b8325', 'fb726472416e99ba11d1c20ce8f0d4f0831a6e9a673d63bb5918e2c3921d8845', 'miwear.watch.o66cn', 'legacy_factory8k_identity_encoding_unverified'),
     ('miwear.watch.o66lj@3.1.26@d4e61778eee0', '185fc5737fa203ff3f109a282feca89a09c12d84bccd44fd7b61d74853f7fa49', 'miwear.watch.o66lj', 'legacy_factory8k_identity_encoding_unverified'),
@@ -91,6 +94,8 @@ def descriptor_for(profile_id, ap_sha256=None):
     if type(profile_id) is not str:
         raise ValueError('Unknown synthetic identity profile')
     descriptor = PROFILE_DESCRIPTORS[profile_id]
+    if profile_id == N67_175_PROFILE and ap_sha256 not in (None, N67_175_AP):
+        raise ValueError('N67 .175 config journal requires the exact AP digest')
     if descriptor['unsupportedReason'] is not None:
         raise ValueError('Synthetic identity profile unsupported: ' + descriptor['unsupportedReason'])
     return descriptor
