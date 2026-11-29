@@ -579,7 +579,7 @@ class Simulator:
             yield
 
     def up(self, target, *, profile=None, timeout=90, gdb=False, gdb_port=None, gdb_wait=False,
-           skip_oobe=None, virtual_serial=None, virtual_address=None):
+           skip_oobe=None, virtual_serial=None, virtual_address=None, launch_token=None):
         try:
             instance = self.instances.resolve(target)
         except AtlasError as error:
@@ -588,11 +588,14 @@ class Simulator:
             instance = None
         name = instance["alias"] if instance else alias(target)
         with self.registry.lock("lifecycle:" + name):
+            if launch_token is not None and (not is_uuid(target) or not instance or instance["uuid"] != target):
+                raise AtlasError("instance_not_found", "Matrix launch requires the exact created instance UUID")
             return self._up(name, instance, profile, timeout, gdb or gdb_wait or gdb_port is not None, gdb_port, gdb_wait,
-                            skip_oobe=skip_oobe, virtual_serial=virtual_serial, virtual_address=virtual_address)
+                            skip_oobe=skip_oobe, virtual_serial=virtual_serial, virtual_address=virtual_address,
+                            launch_token=launch_token)
 
     def _up(self, name, instance, profile, timeout, gdb, gdb_port, gdb_wait, *, env=None,
-            skip_oobe=None, virtual_serial=None, virtual_address=None):
+            skip_oobe=None, virtual_serial=None, virtual_address=None, launch_token=None):
         deadline = Deadline(timeout)
         env = env or self.env
         if gdb_port is not None and (type(gdb_port) is not int or not 0 <= gdb_port <= 65535):
@@ -600,6 +603,9 @@ class Simulator:
         previous = self.registry.read()["sessions"].get(name)
         if previous is not None:
             previous = self.registry.session(name)
+            if launch_token is not None:
+                code = "instance_busy" if previous.get("instance_id") else "session_exists"
+                raise AtlasError(code, f"Existing session owns alias {name}", session=previous)
             if not self._clear_clean_preparation(previous):
                 code = "session_exists"
                 if previous.get("instance_id"):
@@ -621,13 +627,14 @@ class Simulator:
             occupancy = None
             profile_override = profile
             if instance:
+                instance_id = instance["uuid"]
                 self.instances.require_library(env.library)
-                with self.instances.locked() as app:
-                    data = self.registry.read()
+                with self.instances.locked() as app, self.registry.lock():
+                    data = self.registry._read()
                     records = app.records if app else {}
-                    instance = self.instances.resolve_locked(data, records, instance["uuid"])
-                    if instance["alias"] != name:
-                        raise AtlasError("instance_changed", "Instance alias changed during launch. Retry up")
+                    instance = self.instances.resolve_locked(data, records, instance_id)
+                    if (instance["alias"], instance["uuid"]) != (name, instance_id):
+                        raise AtlasError("instance_changed", "Instance identity changed during launch. Retry up")
                     record = instance.get("app_record", {})
                     if record.get("bluetoothMode") == "esp32":
                         raise AtlasError("esp32_mode", "This instance is bound to ESP32 hardware. Start it in Atlas Simulator")
@@ -646,10 +653,11 @@ class Simulator:
             else:
                 _validate_launch_profile(None, profile, virtual_serial, virtual_address)
             return self._launch(name, instance, profile, deadline, gdb, gdb_port, gdb_wait, env, occupancy,
-                                skip_oobe, virtual_serial, virtual_address, profile_override=profile_override)
+                                skip_oobe, virtual_serial, virtual_address, profile_override=profile_override,
+                                launch_token=launch_token)
 
     def _launch(self, name, instance, profile, deadline, gdb, gdb_port, gdb_wait, env, occupancy,
-                skip_oobe, virtual_serial, virtual_address, *, profile_override=None):
+                skip_oobe, virtual_serial, virtual_address, *, profile_override=None, launch_token=None):
         explicit_identity = virtual_serial is not None or virtual_address is not None
         options = _boot_options(env, instance, profile, deadline, skip_oobe, virtual_serial, virtual_address)
         root, nonce, identity = reserve()
@@ -774,10 +782,13 @@ class Simulator:
             self.registry.save_session(item)
             if isinstance(error, KeyboardInterrupt):
                 raise
+            details = {"session": item}
+            if launch_token is not None and item.get("id") is not None:
+                details["launch_token"] = launch_token
             if isinstance(error, AtlasError):
-                error.details["session"] = item
+                error.details.update(details)
                 raise
-            raise AtlasError("up_failed", str(error), session=item) from error
+            raise AtlasError("up_failed", str(error), **details) from error
 
     def _discard_unstarted_preparation(self, item, env, deadline):
         self.registry.save_session(item)

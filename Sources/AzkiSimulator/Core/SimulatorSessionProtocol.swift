@@ -23,13 +23,24 @@ nonisolated struct SimulatorSessionManifest: Codable, Equatable, Sendable {
 }
 
 nonisolated enum SimulatorJSON: Codable, Equatable, Sendable {
-    case string(String), number(Double), bool(Bool), object([String: Self]), array([Self]), null
+    case string(String), number(Double), integer(Int64), bool(Bool), object([String: Self]), array([Self]), null
 
     init(from decoder: Decoder) throws {
         let value = try decoder.singleValueContainer()
         if value.decodeNil() { self = .null }
         else if let decoded = try? value.decode(Bool.self) { self = .bool(decoded) }
         else if let decoded = try? value.decode(String.self) { self = .string(decoded) }
+        // RPK version evidence uses the full signed 64-bit range. The
+        // generic bridge numbers still represent display and sensor values.
+        else if decoder.codingPath.last?.stringValue == "version_code" {
+            self = .integer(try value.decode(Int64.self))
+        }
+        else if decoder.codingPath.last?.stringValue == "version",
+                decoder.codingPath.dropLast().last?.intValue != nil,
+                let inventory = decoder.codingPath.dropLast(2).last?.stringValue,
+                ["inventory", "afterInventory"].contains(inventory) {
+            self = .integer(try value.decode(Int64.self))
+        }
         else if let decoded = try? value.decode(Double.self) { self = .number(decoded) }
         else if let decoded = try? value.decode([String: Self].self) { self = .object(decoded) }
         else { self = .array(try value.decode([Self].self)) }
@@ -40,6 +51,7 @@ nonisolated enum SimulatorJSON: Codable, Equatable, Sendable {
         switch self {
         case .string(let value): try container.encode(value)
         case .number(let value): try container.encode(value)
+        case .integer(let value): try container.encode(value)
         case .bool(let value): try container.encode(value)
         case .object(let value): try container.encode(value)
         case .array(let value): try container.encode(value)
@@ -50,6 +62,7 @@ nonisolated enum SimulatorJSON: Codable, Equatable, Sendable {
     subscript(key: String) -> Self? { if case .object(let object) = self { object[key] } else { nil } }
     var string: String? { if case .string(let value) = self { value } else { nil } }
     var bool: Bool? { if case .bool(let value) = self { value } else { nil } }
+    var integer: Int64? { if case .integer(let value) = self { value } else { nil } }
     var prettyDescription: String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

@@ -97,7 +97,46 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(failure.details["operationID"], self.operation)
         self.assertTrue(failure.details["receipt"]["guestInstalled"])
         self.assertEqual(failure.details["receipt"]["inventoryReadback"], inventory)
+        retry = f"atlas-sim pkg receipt {self.operation} --session {self.client.id}"
+        self.assertEqual(failure.details["retryCommand"], retry)
+        self.assertIn(retry, str(failure))
         self.assertEqual([call.args[0] for call in request.call_args_list].count("guest-install"), 1)
+
+    def test_cli_receipt_queries_original_operation_using_current_link_without_reinstall(self):
+        digest = "a" * 64
+        name, version, fingerprint = "com.example.app", 9007199254740992, "ab12"
+        evidence = {"package_name": name, "version_code": version, "actual_fingerprint": fingerprint}
+        proof = {**evidence, "operationID": self.operation, "sourceSHA256": digest,
+                 "sessionID": "old-peer", "generation": 2}
+        terminal = self._operation("install", guestInstallerAccepted=True, guestInstalled=True, packageKind="quickapp",
+                                   sourcePackageID=name, sourcePackageSHA256=digest, packageVersion=version,
+                                   inventoryReadback=evidence, sessionID="old-peer", generation=2)
+        terminal["packageKind"] = "quickapp"
+        sim = MagicMock(env=self.env)
+        sim.resolve_session.return_value = {"borrowed": True}
+        sim.client_for.return_value = self.client
+        args = cli.parser().parse_args(cli._global_options(
+            ["pkg", "receipt", self.operation, "--session", self.client.id, "--timeout", "5"]))
+        for phase, saved, code in (("readback-persistence-failed", None, "guest_readback_persistence_failed"),
+                                   ("completed", {**proof, "version_code": version + 1}, "guest_receipt_unverified"),
+                                   ("completed", proof, None)):
+            response = {**terminal, "phase": phase, "receipt": {**terminal["receipt"], "readbackReceipt": saved}}
+            disconnected = {**self.ready, "authenticated": False, "transportReady": False, "authPhase": "failed"}
+            with self.subTest(phase=phase, code=code), patch.object(self.client, "request",
+                    side_effect=[disconnected, response]) as request:
+                if code:
+                    with self.assertRaises(AtlasError) as failure:
+                        cli.run(sim, args)
+                    self.assertEqual(failure.exception.code, code)
+                else:
+                    self.assertEqual(cli.run(sim, args)["receipt"]["readbackReceipt"], proof)
+                self.assertEqual([call.args[0] for call in request.call_args_list], ["guest-status", "guest-operation"])
+                expected = {"operationID": self.operation, "expected_session_id": "peer", "expected_generation": 3}
+                self.assertEqual(request.call_args.args[1], expected)
+        with patch.object(self.client, "request") as request, self.assertRaises(AtlasError) as failure:
+            packages.receipt(self.client, "not-a-uuid")
+        self.assertEqual(failure.exception.code, "invalid_operation_id")
+        request.assert_not_called()
 
     def test_stage_auth_install_and_select_terminal_receipts(self):
         calls = []
@@ -304,10 +343,12 @@ class MatrixMcpTests(unittest.TestCase):
             sim.env.library.mkdir(mode=0o700)
             cleaned = []
 
-            def up(name, **_):
+            def up(instance_id, **_):
                 self.assertFalse(sim.registry.read()["sessions"])
                 self.assertFalse(any((sim.env.library / "instances" / row).exists() for row in cleaned))
-                row = sim.registry.instance(name)
+                row = sim.registry.instance(instance_id)
+                self.assertEqual(instance_id, row["uuid"])
+                name = row["alias"]
                 data = sim.env.library / "instances" / row["uuid"]
                 data.mkdir(mode=0o700, parents=True)
                 (data / "working-copy.bin").write_bytes(b"owned by matrix")
@@ -545,6 +586,49 @@ class MatrixMcpTests(unittest.TestCase):
                 sim.down.assert_not_called()
                 sim.delete_instance.assert_not_called()
 
+    def test_matrix_records_and_cleans_only_this_launch_after_first_frame_timeout(self):
+        for ownership in ("current", "different", "missing"):
+            with self.subTest(ownership=ownership), fixture() as directory:
+                root = Path(directory).resolve()
+                sim = MagicMock()
+                sim.env.library = root
+                instance_id = str(uuid.uuid4())
+                original = {"id": str(uuid.uuid4()), "instance_id": instance_id, "session": str(root / "original")}
+                sessions = {"matrix-test-p67": original}
+                sim.instances.create.return_value = {"uuid": instance_id}
+                sim.registry.read.return_value = {"sessions": sessions}
+                sim.delete_instance.return_value = {"status": "deleted", "instance_id": instance_id}
+                device = {"model": "p67", "profile": "fixture-p67", "firmware": "3.101.043",
+                          "ap_sha256": "a" * 64, "build_id": 5, "steps": [{"action": "pkg_install"}]}
+
+                def up(target, *, launch_token, **_kwargs):
+                    self.assertEqual(target, instance_id)
+                    details = {"session": original}
+                    if ownership != "missing":
+                        details["launch_token"] = launch_token if ownership == "current" else uuid.uuid4().hex
+                    raise AtlasError("timeout", "Timed out waiting for first frame", **details)
+
+                sim.up.side_effect = up
+                output = root / "p67"
+                with patch.object(matrix, "_disk_space", return_value={}), \
+                        patch.object(matrix, "_cleanup", side_effect=lambda *_: sessions.clear() or {}) as cleanup, \
+                        patch.object(matrix, "_action") as action:
+                    row = matrix._row(sim, {}, device, output, "test")
+                self.assertEqual(row["steps"][0]["error"]["code"], "timeout")
+                self.assertEqual(row["steps"][1]["status"], "skipped")
+                self.assertFalse(row["ok"])
+                action.assert_not_called()
+                if ownership == "current":
+                    self.assertEqual((row["session_id"], row["session_directory"]), (original["id"], original["session"]))
+                    self.assertTrue(row["reclaimed"])
+                    cleanup.assert_called_once_with(sim, original, output, 60)
+                    sim.delete_instance.assert_called_once_with(instance_id)
+                else:
+                    self.assertNotIn("session_id", row)
+                    self.assertFalse(row["reclaimed"])
+                    cleanup.assert_not_called()
+                    sim.delete_instance.assert_not_called()
+
     def test_matrix_stop_commit_rechecks_id_at_the_lifecycle_lock(self):
         with fixture() as directory:
             root = Path(directory).resolve()
@@ -618,13 +702,17 @@ class MatrixMcpTests(unittest.TestCase):
                 self.assertTrue(blocked.result(timeout=3)["ok"])
                 self.assertTrue(other_entered.is_set())
 
-    def test_matrix_holds_library_lock_through_report_and_rechecks_output(self):
+    def test_matrix_holds_output_lock_across_different_libraries_through_report(self):
         with fixture() as directory:
             root = Path(directory).resolve()
             first = simulator_at(root)
-            second = type(first)(replace(first.env, home=root / "other-registry"), AppStore(root / "other-app"))
+            second = type(first)(replace(first.env, home=root / "other-registry", library=root / "other-library"),
+                                 AppStore(root / "other-app"))
             output, first_recipe, second_recipe = (root / name for name in ("out", "first.json", "second.json"))
-            reporting, release, waiting, second_preflight = (threading.Event() for _ in range(4))
+            output_alias = root / "out-alias"
+            output_alias.symlink_to(output, target_is_directory=True)
+            preflighting, release_preflight, reporting, release, waiting, second_preflight = (
+                threading.Event() for _ in range(6))
             real_report = matrix._report
             def report(output, recipe, rows):
                 if recipe == first_recipe:
@@ -633,9 +721,12 @@ class MatrixMcpTests(unittest.TestCase):
                 return real_report(output, recipe, rows)
             def run_second():
                 waiting.set()
-                return matrix.run(second, second_recipe, output)
+                return matrix.run(second, second_recipe, output_alias, preflight_only=True)
             def check_preflight(simulator, _recipe):
-                if simulator is second:
+                if simulator is first:
+                    preflighting.set()
+                    self.assertTrue(release_preflight.wait(5))
+                else:
                     second_preflight.set()
                 return {"devices": [], "resolved_profiles": []}
             with patch.object(matrix, "preflight", side_effect=check_preflight) as preflight, \
@@ -643,13 +734,18 @@ class MatrixMcpTests(unittest.TestCase):
                     patch.object(matrix, "_report", side_effect=report), ThreadPoolExecutor(max_workers=2) as pool:
                 initial = pool.submit(matrix.run, first, first_recipe, output)
                 try:
-                    self.assertTrue(reporting.wait(3))
+                    self.assertTrue(preflighting.wait(3))
                     self.assertFalse(any(output.iterdir()))
                     second_run = pool.submit(run_second)
                     self.assertTrue(waiting.wait(3))
                     self.assertFalse(second_preflight.wait(.2))
                     self.assertFalse(second_run.done())
+                    release_preflight.set()
+                    self.assertTrue(reporting.wait(3))
+                    self.assertFalse(second_preflight.wait(.2))
+                    self.assertFalse(second_run.done())
                 finally:
+                    release_preflight.set()
                     release.set()
                 self.assertTrue(initial.result(timeout=3)["ok"])
                 with self.assertRaises(AtlasError) as caught:

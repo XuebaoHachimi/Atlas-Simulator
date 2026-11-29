@@ -156,6 +156,46 @@ def _require(result, condition, message):
     return result
 
 
+def _quickapp_readback(client, result, digest):
+    receipt = result["receipt"]
+    if result["operation"].get("phase") == "readback-persistence-failed":
+        retry = f"atlas-sim pkg receipt {result['operationID']} --session {client.id}"
+        raise AtlasError("guest_readback_persistence_failed",
+                         f"Guest installed the RPK, but the readback could not be saved. Retry with: {retry}",
+                         **{**result, "status": "readback_persistence_failed", "sha256": digest, "retryCommand": retry})
+    readback = receipt.get("readbackReceipt")
+    return _require(result, isinstance(readback, dict) and receipt.get("guestInstalled") is True
+                    and readback.get("operationID") == result["operationID"]
+                    and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+                    and readback.get("sourceSHA256") == digest
+                    and readback.get("package_name") == receipt.get("sourcePackageID")
+                    and type(readback.get("version_code")) is int
+                    and readback["version_code"] == receipt.get("packageVersion")
+                    and isinstance(readback.get("actual_fingerprint"), str)
+                    and re.fullmatch(r"(?:[0-9a-f]{2}){1,64}", readback["actual_fingerprint"]) is not None,
+                    "Guest did not read back the installed quickapp and its actual fingerprint")
+
+
+def receipt(client, operation_id, *, timeout=60):
+    if not is_uuid(operation_id):
+        raise AtlasError("invalid_operation_id", "A canonical installation operation UUID is required", exit_code=2)
+    deadline = Deadline(timeout)
+    # Use the current link for request routing. The receipt being saved still
+    # belongs to the installation's original link, even during reconnect.
+    bound = _binding(client.request("guest-status", timeout=deadline.check()))
+    operation = client.request("guest-operation", {**bound, "operationID": operation_id}, timeout=deadline.check())
+    evidence = operation.get("receipt")
+    result = {"status": "completed", "operationID": operation_id, "receipt": evidence, "operation": operation}
+    _require(result, operation.get("operationID") == operation_id and operation.get("kind") == "install"
+             and operation.get("packageKind") == "quickapp"
+             and operation.get("state") == "completed" and isinstance(evidence, dict)
+             and evidence.get("operationID") == operation_id and evidence.get("backendKind") == "guest"
+             and evidence.get("state") == "completed" and evidence.get("packageKind") == "quickapp"
+             and evidence.get("guestInstallerAccepted") is True and evidence.get("guestInstalled") is True,
+             "Guest did not return a confirmed RPK installation for this operation ID")
+    return _quickapp_readback(client, result, evidence.get("sourcePackageSHA256"))
+
+
 def _stage(client, source):
     name = str(uuid.uuid4()) + ".bin"
     directory = client.root / "incoming"
@@ -229,20 +269,7 @@ def install(env, client, source, *, select=False, identifier=None, timeout=90, e
         _require(result, receipt.get("guestInstallerAccepted") is True,
                  "Guest installer acceptance is unverified")
         if receipt.get("packageKind") == "quickapp" or path(source).suffix.lower() == ".rpk":
-            if result["operation"].get("phase") == "readback-persistence-failed":
-                raise AtlasError("guest_readback_persistence_failed",
-                                 "Guest installed the RPK, but the readback could not be saved; retry the original operation",
-                                 **{**result, "status": "readback_persistence_failed", "sha256": digest})
-            readback = receipt.get("readbackReceipt")
-            _require(result, isinstance(readback, dict) and receipt.get("guestInstalled") is True
-                     and readback.get("operationID") == result["operationID"]
-                     and readback.get("sourceSHA256") == digest
-                     and readback.get("package_name") == receipt.get("sourcePackageID")
-                     and type(readback.get("version_code")) is int
-                     and readback["version_code"] == receipt.get("packageVersion")
-                     and isinstance(readback.get("actual_fingerprint"), str)
-                     and re.fullmatch(r"(?:[0-9a-f]{2}){1,64}", readback["actual_fingerprint"]) is not None,
-                     "Guest did not read back the installed quickapp and its actual fingerprint")
+            _quickapp_readback(client, result, digest)
         result.update(sha256=digest, selected=False)
         if select:
             device_id = receipt.get("packageID")

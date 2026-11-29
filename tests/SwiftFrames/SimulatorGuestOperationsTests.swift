@@ -11,7 +11,7 @@ struct SimulatorGuestOperationsTests {
         let package = "com.example.test"
         let pending = "readback-persistence-failed"
         let readback: [String: SimulatorJSON] = [
-            "package_name": .string(package), "version_code": .number(17),
+            "package_name": .string(package), "version_code": .integer(17),
             "actual_fingerprint": .string("aabbcc")
         ]
         var phase = pending
@@ -60,5 +60,53 @@ struct SimulatorGuestOperationsTests {
         #expect(!model.isBusy)
         await model.refresh()
         #expect(askedFor == Array(repeating: operation, count: 4))
+    }
+
+    @Test(arguments: [Int64(9_007_199_254_740_992), Int64.max])
+    func testQuickAppReadbackUsesExactJSONVersionCode(version: Int64) async throws {
+        let model = SimulatorGuestOperationsModel()
+        let operation = UUID().uuidString.lowercased()
+        let package = "com.example.test"
+        let mismatchedVersion = version == .max ? version - 1 : version + 1
+        var savedVersion = mismatchedVersion
+        model.configure(hostSessionID: UUID(), available: true, packagesAvailable: false, command: { name, _ in
+            let fields = """
+            "operationID":"\(operation)","kind":"install","state":"completed",
+            "phase":"completed","packageKind":"quickapp","packageID":"\(package)"
+            """
+            let result: String
+            if name == "guest-status" {
+                result = """
+                {"profileID":"fixture","backendKind":"guest","sessionID":"peer","generation":2,
+                 "authenticated":true,"transportReady":true,"operation":{\(fields)}}
+                """
+            } else {
+                #expect(name == "guest-operation")
+                result = """
+                {\(fields),"receipt":{
+                  "operationID":"\(operation)","backendKind":"guest","state":"completed","packageKind":"quickapp",
+                  "guestInstallerAccepted":true,"guestInstalled":true,
+                  "inventoryReadback":{"package_name":"\(package)","version_code":\(version),"actual_fingerprint":"aabbcc"},
+                  "readbackReceipt":{"operationID":"\(operation)","package_name":"\(package)",
+                    "version_code":\(savedVersion),"actual_fingerprint":"aabbcc"},
+                  "afterInventory":[{"id":"\(package)","name":"Test","version":\(version),"fingerprint":"aabbcc"}]}}
+                """
+            }
+            let response = Data("{\"ok\":true,\"result\":\(result)}".utf8)
+            return try JSONDecoder().decode(SimulatorBridgeResponse.self, from: response).checkedResult()
+        }, install: { _, _, _ in
+            Issue.record("Readback verification must not reinstall")
+            return .null
+        })
+        defer { model.invalidate() }
+
+        await model.refresh()
+        #expect(model.errorMessage?.contains("应用安装回执未通过核对") == true)
+        #expect(model.resultMessage == nil)
+        savedVersion = version
+        await model.refresh()
+        #expect(model.resultMessage == "应用已安装")
+        #expect(model.errorMessage == nil)
+        #expect(model.applications.first?.version == Int(version))
     }
 }

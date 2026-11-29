@@ -591,7 +591,7 @@ def main():
         with args.firmware.open('rb') as original_stream:
             original_input_sha256 = hashlib.file_digest(original_stream, 'sha256').hexdigest()
     boot_ap_sha256 = original_input_sha256
-    boot_ap_bytes = firmware_bytes if instance_nor is not None else None
+    boot_ap_bytes = firmware_bytes
     skip_binding_applied = False
     if args.resource and not args.resource.is_file():
         parser.error(f'Resource image missing: {args.resource}')
@@ -722,8 +722,7 @@ def main():
         qmp_path = Path(temporary) / 'qmp.sock'
         kernel_path = args.firmware
         if boot_ap_bytes is not None:
-            # QEMU opens -kernel later. Pin it to the bytes used for NOR
-            # validation and any intentional boot-copy transformation.
+            # QEMU opens -kernel later. Pin it to the measured boot AP bytes.
             kernel_path = Path(temporary) / 'boot-ap.bin'
             fd = os.open(kernel_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, 'wb') as stream:

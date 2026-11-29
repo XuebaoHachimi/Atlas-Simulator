@@ -795,6 +795,56 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(self.sim.registry.read()["sessions"], {})
         self.assertEqual(list(self.root.glob("atl-*")), [])
 
+    def test_matrix_up_rechecks_exact_uuid_under_lifecycle_lock_before_allocating(self):
+        identifier = self.instance["uuid"]
+        lock = self.sim.registry.lock
+
+        @contextmanager
+        def replace_at_lock(name="registry"):
+            with lock(name):
+                if name == "lifecycle:band":
+                    with self.sim.registry.edit() as data:
+                        del data["instances"]["band"]
+                    self.sim.registry.create("band", "profile")
+                    # A replacement can match the UUID string as a display name.
+                    with self.sim.registry.edit() as data:
+                        data["instances"]["band"]["display_name"] = identifier
+                yield
+
+        with patch.object(self.sim.registry, "lock", side_effect=replace_at_lock), \
+                patch("atlas_sim.session.InstanceOccupancy") as occupancy, \
+                patch("atlas_sim.session.reserve") as reserve:
+            with self.assertRaises(AtlasError) as failure:
+                self.sim.up(identifier, launch_token="matrix-row")
+        self.assertEqual(failure.exception.code, "instance_changed")
+        occupancy.assert_not_called()
+        reserve.assert_not_called()
+        self.assertNotEqual(self.sim.registry.instance("band")["uuid"], identifier)
+        self.assertEqual(self.sim.registry.read()["sessions"], {})
+
+    def test_first_frame_timeout_marks_only_newly_launched_session_as_owned(self):
+        options = {"serial": "TEST", "address": "02:11:22:33:44:55"}
+        prepare = self._prepare(True, {"skipOOBE": True, "virtualIdentity": options}, options)
+        timeout = AtlasError("timeout", "No first frame", exit_code=3)
+        with patch("atlas_sim.env.Environment.call", side_effect=prepare), \
+                patch("atlas_sim.session.subprocess.Popen", return_value=MagicMock(pid=41200)) as launch, \
+                patch("atlas_sim.session.reap_in_background"), patch("atlas_sim.session.process_identity", return_value=None), \
+                patch("atlas_sim.session._start", return_value={"generation": 7}), \
+                patch("atlas_sim.vision.wait_stable_frame", side_effect=timeout):
+            with self.assertRaises(AtlasError) as failed:
+                self.sim.up(self.instance["uuid"], launch_token="matrix-row")
+            with self.assertRaises(AtlasError) as existing:
+                self.sim.up(self.instance["uuid"], launch_token="different-row")
+        launch.assert_called_once()
+        self.assertIs(failed.exception, timeout)
+        self.assertEqual(timeout.details["launch_token"], "matrix-row")
+        session = self.sim.registry.session("band")
+        self.assertEqual(session, timeout.details["session"])
+        self.assertEqual(session["phase"], "starting")
+        self.assertNotIn("launch_token", session)
+        self.assertEqual(existing.exception.code, "instance_busy")
+        self.assertNotIn("launch_token", existing.exception.details)
+
     def test_retry_clears_orphan_clean_preparation(self):
         container, _, identity = reserve()
         self.sim.registry.claim_session({"alias": "band", "instance_id": self.instance["uuid"], "phase": "preparing",

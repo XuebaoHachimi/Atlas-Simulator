@@ -398,7 +398,8 @@ class PeerService:
             if self.central.state not in ('inactive','failed'): raise ValueError('Guest connection is already active')
             if self.central.state == 'failed':
                 old = self.central
-                self.operations.close()
+                previous = self.operations
+                previous.close()
                 if self.controller.connected: self._send(self.controller.disconnect_local())
                 self.central = self._central()
                 # An in-progress binding can be retried only inside the same
@@ -408,7 +409,9 @@ class PeerService:
                 old.p256.close()
                 self.protocol.on_l2cap = self.central.consume
                 self.central.link = self.protocol
-                self.operations = self._operations()
+                operations = self._operations()
+                operations.retain_pending_readback(previous)
+                self.operations = operations
             self.central.state = 'idle'; self.central.next_at = self.clock()
             return self.status()
         expected = dict(expected_session_id=value['sessionID'],expected_generation=value['generation'])

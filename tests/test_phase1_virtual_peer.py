@@ -190,6 +190,12 @@ class Phase1VolumeTests(unittest.TestCase):
                 instance_data.validate_nor_geometry(board, ap_sha256="1" * 64, ap_bytes=len(ap))
 
     def test_direct_runner_passes_pinned_ap_bytes_to_qemu_when_input_is_replaced(self):
+        self.check_direct_runner_pins_boot_ap(instance_nor=True)
+
+    def test_direct_runner_without_nor_passes_pinned_ap_bytes_when_input_is_replaced(self):
+        self.check_direct_runner_pins_boot_ap(instance_nor=False)
+
+    def check_direct_runner_pins_boot_ap(self, *, instance_nor):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             original = b"verified AP"
@@ -206,13 +212,16 @@ class Phase1VolumeTests(unittest.TestCase):
                               configOffset=0x7c000, configBytes=0x4000)
             nand = {"dataImage": str(root / "nand-data.bin"), "spareImage": str(root / "nand-spare.bin")}
             board = dict(chip="best1503", profile_id=PROFILE, ap_sha256=AP, geometry=geometry,
-                         nor_geometry=descriptor, factory_bytes=0x2000, instance_storage=nand)
-            board["instance_nor"] = instance_data.validate_instance_nor(nor, "1" * 64, False, board, nand,
-                                                                       ap_sha256=AP, ap_bytes=len(original))
-            profile.write_text(json.dumps(board))
+                         nor_geometry=descriptor, factory_bytes=0x2000)
             argv = ["runner", "--firmware", str(firmware), "--board-profile", str(profile), "--qemu", str(qemu),
-                    "--resource", str(resource), "--log-dir", str(root / "logs"), "--instance-data-image", "unused",
-                    "--instance-nor-image", str(nor), "--instance-nor-sha256", "1" * 64]
+                    "--resource", str(resource), "--log-dir", str(root / "logs")]
+            if instance_nor:
+                board["instance_storage"] = nand
+                board["instance_nor"] = instance_data.validate_instance_nor(nor, "1" * 64, False, board, nand,
+                                                                           ap_sha256=AP, ap_bytes=len(original))
+                argv += ["--instance-data-image", "unused", "--instance-nor-image", str(nor),
+                         "--instance-nor-sha256", "1" * 64]
+            profile.write_text(json.dumps(board))
             def replace_input(*_args):
                 replacement = root / "replacement"
                 replacement.write_bytes(b"differentAP")
@@ -234,6 +243,7 @@ class Phase1VolumeTests(unittest.TestCase):
                     runner.main()
                 hashing.sha256.assert_called_once_with(original)
                 launch.assert_called_once()
+                self.assertEqual(firmware.read_bytes(), b"differentAP")
 
     @unittest.skipUnless(sys.platform == "darwin", "synthetic P-256 uses macOS Security")
     def test_exact_ap_journal_has_crc_protected_identity_and_erased_following_slots(self):
@@ -545,6 +555,67 @@ class QuickappBridgeTests(unittest.TestCase):
                 service.connection_timeout, service.clock = 30, lambda: 0
                 service._dispatch_external(raw_open)
                 bridge.assert_called_once()
+
+    def test_builtin_reconnect_retains_pending_install_for_original_operation_query(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder).resolve()
+            api = GuestAPI()
+            save = MagicMock(side_effect=OSError(errno.ENOSPC, "full"))
+            ops, instance, operation_id = self.begin_install(api, folder, save=save)
+            api.receive(inventory((NAME, 17, FINGERPRINT)))
+            ops.tick()
+            sent_before = api.sent[:]
+            next_api = GuestAPI()
+            next_api.generation = api.generation + 1
+            old = MagicMock(api=api, state="failed")
+            service = PeerService.__new__(PeerService)
+            service.run, service.replay = folder, {}
+            service.external, service.connection, service.operations = None, object(), ops
+            service.controller, service.central, service.protocol = MagicMock(connected=False), old, MagicMock()
+            service.private_state = {"binding": {}, "instanceID": instance, "profileID": PROFILE}
+            service.clock = lambda: 0
+            service._central = MagicMock(return_value=MagicMock(api=next_api))
+            service.status = lambda: service.operations.status()
+
+            def call(command, link, **fields):
+                arguments = runtime_peer.validate_arguments(command, {
+                    "expected_session_id": link.session, "expected_generation": link.generation, **fields})
+                return json.loads(service.process_request(json.dumps(arguments).encode()))
+
+            after_reconnect = call("guest-connect", api)
+            self.assertTrue(after_reconnect["ok"], after_reconnect)
+            self.assertEqual(after_reconnect["result"]["operation"]["operationID"], operation_id)
+            self.assertTrue(service.operations.readback_pending)
+            self.assertIs(service.operations.api, next_api)
+            stale = call("guest-operation", api, operationID=operation_id)
+            self.assertEqual(stale["error"]["code"], "stale_session")
+            unrelated = call("guest-operation", next_api, operationID=str(uuid.uuid4()))
+            self.assertFalse(unrelated["ok"])
+            save.assert_called_once()
+            open_bridge = {"command": "external-open", "packageName": NAME, "installOperationID": operation_id}
+            with self.assertRaisesRegex(ValueError, "must be persisted"):
+                service._dispatch_external(open_bridge)
+
+            pending = service.operations.last_receipt(operation_id)
+            self.assertEqual(pending["readbackPersistence"]["errno"], errno.ENOSPC)
+            self.assertEqual(pending["inventoryReadback"], {
+                "package_name": NAME, "version_code": 17, "actual_fingerprint": FINGERPRINT.hex()})
+            with patch("backend.src.virtual_peer.service.save_quickapp_readback", side_effect=OSError(errno.ENOSPC, "full")):
+                retry = call("guest-operation", next_api, operationID=operation_id)
+            self.assertTrue(retry["ok"], retry)
+            self.assertEqual(retry["result"]["receipt"], pending)
+            self.assertTrue(service.operations.readback_pending)
+            completed = call("guest-operation", next_api, operationID=operation_id)
+            self.assertTrue(completed["ok"], completed)
+            self.assertFalse(service.operations.readback_pending)
+            runtime_packages.verify_quickapp_readback(folder, completed["result"], profile_id=PROFILE, instance_id=instance)
+            proof = completed["result"]["receipt"]["readbackReceipt"]
+            self.assertEqual((proof["sessionID"], proof["generation"]), (api.session, api.generation))
+            self.assertEqual({key: proof[key] for key in pending["inventoryReadback"]}, pending["inventoryReadback"])
+            with self.assertRaisesRegex(ValueError, "generation changed"):
+                service._dispatch_external(open_bridge)
+            self.assertEqual(api.sent, sent_before)
+            self.assertEqual(next_api.sent, [])
 
     def test_queries_before_first_wire_send_share_one_queued_announcement(self):
         with patch("backend.src.virtual_peer.business_session.AESModes") as aes:

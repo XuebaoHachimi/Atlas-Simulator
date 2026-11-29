@@ -1,4 +1,6 @@
 """Serial Atlas Hub acceptance with exact firmware and host build identities."""
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -316,15 +318,25 @@ def _row(simulator, config, device, directory, run_id):
     def option(key, default):
         return device.get(key, config.get(key, default))
 
-    def boot():
+    def remember_session(session):
         nonlocal original_session
-        receipt = simulator.up(name, timeout=min(deadline.check(), option("boot_timeout", 100)))
-        session = receipt["session"]
-        if (session.get("instance_id") != result["instance_id"] or not is_uuid(session.get("id"))
+        if (not isinstance(session, dict) or session.get("instance_id") != result["instance_id"]
+                or session.get("borrowed") is True or not is_uuid(session.get("id"))
                 or not isinstance(session.get("session"), str) or not Path(session["session"]).is_absolute()):
             raise AtlasError("session_unverified", "Matrix boot did not return the owned session identity")
         original_session = dict(session)
         result.update(session_id=session["id"], session_directory=session["session"])
+
+    def boot():
+        launch_token = uuid.uuid4().hex
+        try:
+            receipt = simulator.up(result["instance_id"], timeout=min(deadline.check(), option("boot_timeout", 100)),
+                                   launch_token=launch_token)
+        except AtlasError as error:
+            if error.details.get("launch_token") == launch_token:
+                remember_session(error.details.get("session"))
+            raise
+        remember_session(receipt["session"])
         return receipt
 
     def active_session(*, allow_absent=False):
@@ -464,12 +476,26 @@ def _report(directory, config, rows, issue=None, checked=None):
     return value
 
 
+@contextmanager
+def _lock_output(output):
+    # Lock the directory inode so alternate paths share the reservation, with
+    # no marker in the report directory or state left behind on process exit.
+    fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not os.path.samestat(os.fstat(fd), output.stat()):
+            raise AtlasError("matrix_output_changed", "Matrix output directory changed while waiting for its lock")
+        yield
+    finally:
+        os.close(fd)
+
+
 def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
     if type(jobs) is not int or jobs != 1:
         raise AtlasError("invalid_jobs", "Atlas Hub acceptance requires --jobs 1", exit_code=2)
     output = path(output)
     output.mkdir(parents=True, exist_ok=True)
-    with simulator.registry.library_lock("matrix-run"):
+    with simulator.registry.library_lock("matrix-run"), _lock_output(output):
         if any(output.iterdir()):
             raise AtlasError("matrix_output_exists", "Matrix output must be an empty directory")
         try:

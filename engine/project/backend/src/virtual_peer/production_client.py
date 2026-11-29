@@ -73,6 +73,14 @@ class GuestOperations:
     def readback_pending(self):
         return self.operation is not None and self.operation['phase'] == 'readback-persistence-failed'
 
+    def retain_pending_readback(self, previous):
+        if previous.readback_pending:
+            # Persistence is a host write. Keep the confirmed inventory and
+            # its original link identity while the new API owns guest traffic.
+            self.operation = copy.deepcopy(previous.operation)
+            self.receipt = copy.deepcopy(previous.receipt)
+            self.identity = previous.identity
+
     def _current(self):
         status = self.api.status()
         if not status.authenticated or not status.transport_ready or status.backend_kind not in ('guest', 'fixture'):

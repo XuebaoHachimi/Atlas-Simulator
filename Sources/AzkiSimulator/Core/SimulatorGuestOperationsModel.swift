@@ -317,7 +317,7 @@ final class SimulatorGuestOperationsModel {
             if kind == .quickapp {
                 guard receipt["guestInstalled"]?.bool == true, let readback = receipt["inventoryReadback"],
                       let package = readback["package_name"]?.string, !package.isEmpty,
-                      let version = Self.integer(readback["version_code"]),
+                      let version = readback["version_code"]?.integer, version >= 0,
                       let fingerprint = readback["actual_fingerprint"]?.string, !fingerprint.isEmpty else {
                     throw Self.invalid("设备应用库存读回无效")
                 }
@@ -331,7 +331,7 @@ final class SimulatorGuestOperationsModel {
                     return false
                 }
                 guard let saved = receipt["readbackReceipt"], saved["operationID"]?.string == id,
-                      saved["package_name"]?.string == package, Self.integer(saved["version_code"]) == version,
+                      saved["package_name"]?.string == package, saved["version_code"]?.integer == version,
                       saved["actual_fingerprint"]?.string == fingerprint else {
                     throw Self.invalid("应用安装回执未通过核对")
                 }
@@ -383,7 +383,8 @@ final class SimulatorGuestOperationsModel {
             let apps = try entries.map { entry -> QuickApp in
                 guard let id = entry["id"]?.string, Self.validText(id, limit: 128), !id.isEmpty,
                       ids.insert(id).inserted, let name = entry["name"]?.string, Self.validText(name, limit: 512),
-                      let version = Self.integer(entry["version"]), let fingerprint = entry["fingerprint"]?.string,
+                      let version = entry["version"]?.integer.flatMap(Int.init(exactly:)), version >= 0,
+                      let fingerprint = entry["fingerprint"]?.string,
                       fingerprint.utf8.count <= 128,
                       fingerprint.range(of: "^(?:[0-9a-f]{2})*$", options: .regularExpression) != nil else {
                     throw Self.invalid("设备应用条目无效")

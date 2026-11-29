@@ -130,7 +130,7 @@ def parser():
     item.add_argument("--regex", required=True)
     item.add_argument("--name", choices=logs.NAMES, default="uart0.log")
     timeout(item, 30)
-    entries = group("pkg", "Inspect, install, list, select or uninstall native guest packages")
+    entries = group("pkg", "Manage native guest packages and installation receipts")
     item = entries.add_parser("inspect")
     item.add_argument("source")
     item.add_argument("--profile")
@@ -146,6 +146,9 @@ def parser():
     item.add_argument("--identifier")
     item.add_argument("--receipt", help="Save the verified install receipt as JSON")
     timeout(item, 90)
+    item = entries.add_parser("receipt", help="Query an RPK install and retry saving its original receipt")
+    item.add_argument("operation_id", metavar="OPERATION_ID")
+    timeout(item, 60)
     for name in ("select", "uninstall"):
         item = entries.add_parser(name)
         item.add_argument("identifier")
@@ -295,6 +298,8 @@ def run(sim, args):
             return result
         if act == "list":
             return packages.inventory(client, args.kind, timeout=args.timeout)
+        if act == "receipt":
+            return packages.receipt(client, args.operation_id, timeout=args.timeout)
         if act == "select":
             return packages.select(client, args.identifier, timeout=args.timeout)
         return packages.uninstall(client, args.identifier, args.fingerprint, timeout=args.timeout)
