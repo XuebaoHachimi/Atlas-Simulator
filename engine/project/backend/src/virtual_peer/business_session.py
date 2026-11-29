@@ -15,6 +15,8 @@ class SessionView:
     def status(self):return self.__owner.status()
     def submit(self,channel,opcode,payload,*,expected_generation):
         return self.__owner.submit(channel,opcode,payload,expected_generation=expected_generation)
+    def is_queued(self, request_id):
+        return any(item[0] == request_id for item in self.__owner.queue)
     def poll(self):
         owner=self.__owner;events=list(owner.events);owner.events.clear();return events
 

@@ -1,11 +1,13 @@
 import binascii
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 import errno
 import io
 import json
 import os
 from pathlib import Path
+import selectors
 import socket
 import stat
 import struct
@@ -62,6 +64,9 @@ class GuestAPI:
         self.sent.append((channel, opcode, payload))
         return f"{self.generation}:{len(self.sent)}"
 
+    def is_queued(self, request_id):
+        return False
+
     def receive(self, payload):
         self.events.append(SessionEvent(self.session, self.generation, "business_message", 1, 2, payload))
 
@@ -73,6 +78,21 @@ def inventory(*entries):
     items = b"".join(wire.blob(1, wire.blob(1, name) + wire.blob(2, fingerprint) + wire.integer(3, version))
                      for name, version, fingerprint in entries)
     return wire.envelope(20, 0, 22, wire.blob(1, items))
+
+
+def n67_ap_fixture(source):
+    catalog = json.loads((ROOT / "engine/catalog.json").read_text())
+    recipe = next(item["recipe"] for item in catalog["profiles"] if item["id"] == PROFILE)
+    ap = bytearray(recipe["ap"]["size"])
+    for offset, name, start, count in ((0x55a7c8, b"nand_data", 57600, 73472),
+                                       (0x567c28, b"flash_config", 992, 32)):
+        ap[offset:offset+len(name)] = name
+        struct.pack_into("<3I", ap, offset+104, start, count, 0)
+    for offset in (0x49bdb4, 0x49bea0, 0x49bf78):
+        struct.pack_into("<I", ap, offset, 0x287fe000)
+    recipe["ap_path"] = str(source)
+    source.write_bytes(ap)
+    return recipe, ap
 
 
 class Phase1VolumeTests(unittest.TestCase):
@@ -130,19 +150,9 @@ class Phase1VolumeTests(unittest.TestCase):
                 self.assertEqual(opened.call_count, 2)
 
     def test_n67_175_split_nor_layout_uses_measured_ap_records_and_literals(self):
-        catalog = json.loads((ROOT / "engine/catalog.json").read_text())
-        recipe = next(item["recipe"] for item in catalog["profiles"] if item["id"] == PROFILE)
-        ap = bytearray(recipe["ap"]["size"])
-        for offset, name, start, count in ((0x55a7c8, b"nand_data", 57600, 73472),
-                                           (0x567c28, b"flash_config", 992, 32)):
-            ap[offset:offset+len(name)] = name
-            struct.pack_into("<3I", ap, offset+104, start, count, 0)
-        for offset in (0x49bdb4, 0x49bea0, 0x49bf78):
-            struct.pack_into("<I", ap, offset, 0x287fe000)
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "ap"
-            recipe["ap_path"] = str(source)
-            source.write_bytes(ap)
+            recipe, ap = n67_ap_fixture(source)
             with patch("multi_device.hashlib.sha256") as sha:
                 sha.return_value.hexdigest.return_value = AP
                 board = multi_device.board_profile(recipe, 117964800, "yaffs")
@@ -156,6 +166,74 @@ class Phase1VolumeTests(unittest.TestCase):
                 source.write_bytes(ap)
                 with self.assertRaisesRegex(ValueError, "measured NOR"):
                     multi_device.board_profile(recipe, 117964800, "yaffs")
+
+    def test_n67_import_id_requires_exact_ap_and_measured_partition_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "ap"
+            recipe, ap = n67_ap_fixture(source)
+            imported = {**recipe, "id": "miwear.watch.n67cn@0@123456789abc"}
+            with patch("multi_device.hashlib.sha256") as sha:
+                sha.return_value.hexdigest.return_value = AP
+                fixed = multi_device.board_profile(recipe, 117964800, "yaffs")
+                board = multi_device.board_profile(imported, 117964800, "yaffs")
+                self.assertEqual(board["nor_geometry"], {**fixed["nor_geometry"], "profileID": imported["id"]})
+                for profile in (recipe, imported):
+                    sha.return_value.hexdigest.return_value = "1" * 64
+                    with self.assertRaisesRegex(ValueError, "measured NOR"):
+                        multi_device.board_profile(profile, 117964800, "yaffs")
+                sha.return_value.hexdigest.return_value = AP
+                struct.pack_into("<I", ap, 0x49bdb4, 0x287fc000)
+                source.write_bytes(ap)
+                with self.assertRaisesRegex(ValueError, "measured NOR"):
+                    multi_device.board_profile(imported, 117964800, "yaffs")
+            with self.assertRaisesRegex(ValueError, "original AP SHA-256"):
+                instance_data.validate_nor_geometry(board, ap_sha256="1" * 64, ap_bytes=len(ap))
+
+    def test_direct_runner_passes_pinned_ap_bytes_to_qemu_when_input_is_replaced(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            original = b"verified AP"
+            firmware, profile, qemu, resource = (root / name for name in ("ap.bin", "board.json", "qemu", "resource"))
+            firmware.write_bytes(original)
+            qemu.touch(); resource.touch()
+            nor = root / "nor-config.bin"
+            nor.write_bytes(bytes(0x8000))
+            nor.chmod(0o600)
+            geometry = {"ap-offset": 0xc0000, "reset-sp": 0, "flash-bytes": 0x800000, "factory-offset": 0x7fe000,
+                        "nv-offset": 0x7fc000, "nand-data-offset": 0, "config-offset": 0x7c000, "config-bytes": 0x4000}
+            descriptor = dict(profileID=PROFILE, apSHA256=AP, apBytes=len(original), apOffset=0xc0000,
+                              flashBytes=0x800000, offset=0x7fc000, bytes=0x8000, factoryOffset=0x7fe000,
+                              configOffset=0x7c000, configBytes=0x4000)
+            nand = {"dataImage": str(root / "nand-data.bin"), "spareImage": str(root / "nand-spare.bin")}
+            board = dict(chip="best1503", profile_id=PROFILE, ap_sha256=AP, geometry=geometry,
+                         nor_geometry=descriptor, factory_bytes=0x2000, instance_storage=nand)
+            board["instance_nor"] = instance_data.validate_instance_nor(nor, "1" * 64, False, board, nand,
+                                                                       ap_sha256=AP, ap_bytes=len(original))
+            profile.write_text(json.dumps(board))
+            argv = ["runner", "--firmware", str(firmware), "--board-profile", str(profile), "--qemu", str(qemu),
+                    "--resource", str(resource), "--log-dir", str(root / "logs"), "--instance-data-image", "unused",
+                    "--instance-nor-image", str(nor), "--instance-nor-sha256", "1" * 64]
+            def replace_input(*_args):
+                replacement = root / "replacement"
+                replacement.write_bytes(b"differentAP")
+                replacement.replace(firmware)
+                return "none"
+            def capture_launch(command, **_kwargs):
+                kernel = Path(command[command.index("-kernel") + 1])
+                self.assertNotEqual(kernel, firmware)
+                self.assertEqual(kernel.read_bytes(), original)
+                self.assertEqual(stat.S_IMODE(kernel.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(kernel.parent.stat().st_mode), 0o700)
+                raise RuntimeError("captured launch")
+            with patch.object(sys, "argv", argv), patch.object(runner, "validate_instance_images", return_value=nand), \
+                    patch.object(runner, "hashlib") as hashing, patch.object(runner.resource, "setrlimit"), \
+                    patch.object(runner, "qemu_display_backend", side_effect=replace_input), \
+                    patch.object(runner.subprocess, "Popen", side_effect=capture_launch) as launch:
+                hashing.sha256.return_value.hexdigest.return_value = AP
+                with self.assertRaisesRegex(RuntimeError, "captured launch"):
+                    runner.main()
+                hashing.sha256.assert_called_once_with(original)
+                launch.assert_called_once()
 
     @unittest.skipUnless(sys.platform == "darwin", "synthetic P-256 uses macOS Security")
     def test_exact_ap_journal_has_crc_protected_identity_and_erased_following_slots(self):
@@ -427,7 +505,7 @@ class QuickappBridgeTests(unittest.TestCase):
                 self.assertNotIn("readbackReceipt", completed["receipt"])
                 with self.assertRaisesRegex(ValueError, "retry the confirmed"):
                     ops.start_inventory(expected_session_id=api.session, expected_generation=api.generation)
-                with self.assertRaisesRegex(ValueError, "No completed guest readback"):
+                with self.assertRaisesRegex(ValueError, "must be persisted"):
                     service._dispatch_external(open_bridge)
                 self.assertEqual(api.sent, sent)
             completed = ops.operation_status(operation_id)
@@ -437,6 +515,55 @@ class QuickappBridgeTests(unittest.TestCase):
             self.assertEqual(len(list(folder.iterdir())), 1)
             self.assertEqual(service._dispatch_external(open_bridge)["state"], "ready")
 
+    def test_pending_readback_blocks_both_bridge_modes_before_handoff(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder).resolve()
+            api = GuestAPI()
+            save = MagicMock(side_effect=OSError(errno.ENOSPC, "full"))
+            ops, _, operation_id = self.begin_install(api, folder, save=save)
+            api.receive(inventory((NAME, 17, FINGERPRINT)))
+            ops.tick()
+            service = PeerService.__new__(PeerService)
+            service.external, service.connection, service.operations = None, object(), ops
+            service.controller, service.central, service.protocol = MagicMock(), MagicMock(api=api), MagicMock()
+            raw_open = {"command": "external-open"}
+            scoped_open = {**raw_open, "packageName": NAME, "installOperationID": operation_id}
+            with patch("backend.src.virtual_peer.service.ExternalCentral") as bridge:
+                for request in (raw_open, scoped_open, {"command": "external-close"}, {"command": "external-reconnect"}):
+                    with self.assertRaisesRegex(ValueError, "must be persisted"):
+                        service._dispatch_external(request)
+                self.assertIsNone(service.external)
+                self.assertIs(service.operations, ops)
+                save.assert_called_once()
+                bridge.assert_not_called()
+                service.controller.disconnect_local.assert_not_called()
+                service.central.business.invalidate.assert_not_called()
+                save.side_effect = lambda instance, receipt: save_quickapp_readback(folder, instance, receipt)
+                ops.operation_status(operation_id)
+                service.controller.connected = False
+                service.private_state = {"binding": None}
+                service.connection_timeout, service.clock = 30, lambda: 0
+                service._dispatch_external(raw_open)
+                bridge.assert_called_once()
+
+    def test_queries_before_first_wire_send_share_one_queued_announcement(self):
+        with patch("backend.src.virtual_peer.business_session.AESModes") as aes:
+            aes.return_value.ctr.side_effect = lambda _key, _iv, data: data
+            channel = BusinessChannel()
+        channel.confirm_from_guest(0, bytes(16), bytes(16), 1024)
+        bridge = PackageBridge(channel.api, {"package_name": NAME, "actual_fingerprint": FINGERPRINT.hex(),
+                                             "sessionID": channel.session_id, "generation": 0})
+        bridge.announce_ready()
+        basic = wire.blob(1, NAME) + wire.blob(2, FINGERPRINT)
+        query = b"\x01\x02" + wire.envelope(20, 6, 22, wire.blob(5, basic))
+        for sequence in range(10, 17):
+            channel.receive(sequence, query)
+            bridge.tick()
+        for _ in range(7):
+            bridge.send(NAME, 0, b"ping")
+        routes = [wire.route(channel.next_wire(sequence, 0)[2:])[0] for sequence in range(8)]
+        self.assertEqual(routes, [(20, 7)] + [(20, 8)] * 7)
+
 
 class PeerShutdownTests(unittest.TestCase):
     def test_shutdown_accepts_hci_write_errors_and_drains_tail_before_close(self):
@@ -445,6 +572,7 @@ class PeerShutdownTests(unittest.TestCase):
                 with self.subTest(write_error=write_error, shutdown=shutdown):
                     service = PeerService.__new__(PeerService)
                     service.shutting_down, service.hci_closed, service.stop = (threading.Event() for _ in range(3))
+                    service.hci_lifecycle = threading.Lock()
                     service.hci_write_closed = False
                     service.connection, service.central, service.operations = MagicMock(), MagicMock(), MagicMock()
                     connection = service.connection
@@ -479,4 +607,49 @@ class PeerShutdownTests(unittest.TestCase):
                     else:
                         self.assertEqual(service.failure, "virtual-peer-service-failed")
                         service.protocol.feed.assert_not_called()
-                    self.assertTrue(service.hci_closed.is_set())
+                    self.assertEqual(service.hci_closed.is_set(), shutdown)
+
+    def test_close_waits_for_reader_eof_and_reports_missing_eof_on_timeout(self):
+        for send_eof in (True, False):
+            reader, writer = socket.socketpair()
+            with self.subTest(send_eof=send_eof), reader, writer, \
+                    ThreadPoolExecutor(max_workers=1) as calls:
+                service = PeerService.__new__(PeerService)
+                service.shutting_down, service.hci_closed, service.stop, service.core_ready = (
+                    threading.Event() for _ in range(4))
+                service.core_ready.set()
+                service.core_pid = os.getpid()
+                service.hci_lifecycle = threading.Lock()
+                service.closed = False
+                service.connection, service.close_result = None, None
+                service.clients, service.owned, service.listeners, service.tx = {}, {}, [], bytearray()
+                service.selector = selectors.DefaultSelector()
+                service._log = MagicMock()
+                service.central, service.protocol = MagicMock(), MagicMock()
+                observed, waiting = threading.Event(), threading.Event()
+                service.protocol.feed.side_effect = lambda _data: observed.set() or []
+                service._register_hci(reader, service.core_pid)
+                def read_tail():
+                    while not service.stop.is_set() and not service.hci_closed.is_set():
+                        for key, _mask in service.selector.select(.01):
+                            service._read_hci(key.fileobj)
+                service.thread = threading.Thread(target=read_tail, daemon=True)
+                service.thread.start()
+                service.begin_shutdown()
+                wait_for_eof = service.hci_closed.wait
+                def notify_wait(timeout):
+                    waiting.set()
+                    return wait_for_eof(timeout)
+                with patch.object(service.hci_closed, "wait", side_effect=notify_wait):
+                    closing = calls.submit(service.close, drain_timeout=2 if send_eof else .1)
+                    self.assertTrue(waiting.wait(1))
+                    writer.sendall(b"queued tail")
+                    self.assertTrue(observed.wait(1))
+                    if send_eof:
+                        self.assertFalse(closing.done())
+                        writer.shutdown(socket.SHUT_WR)
+                    expected = "eof" if send_eof else "timeout"
+                    self.assertEqual(closing.result(timeout=3), expected)
+                self.assertEqual(service.close(), expected)
+                self.assertFalse(service.thread.is_alive())
+                self.assertEqual(service.hci_closed.is_set(), send_eof)

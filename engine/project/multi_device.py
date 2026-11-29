@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from device_catalog import ROOT, digest, load_catalog, prepare_storage, select, zip_member_records
-from backend.src.virtual_peer.state import N67_175_AP, N67_175_PROFILE
+from backend.src.virtual_peer.state import N67_175_AP, N67_175_MODEL, N67_175_PROFILE, uses_n67_175_layout
 
 BACKEND = ROOT/'backend'
 
@@ -91,6 +91,8 @@ def _attach_nor_geometry(board, profile, ap_data, factory_bytes):
 
 def board_profile(profile, resource_bytes, storage_kind='romfs'):
     ap=profile['ap']
+    if profile['id'] == N67_175_PROFILE and (profile['model'] != N67_175_MODEL or storage_kind != 'yaffs'):
+        raise ValueError('N67 .175 profile requires the measured YAFFS board model')
     if profile['model'] == 'miwear.watch.o62m':
         from backend.src.xring_media import board_profile as xring_board
         return xring_board(profile)
@@ -139,7 +141,7 @@ def board_profile(profile, resource_bytes, storage_kind='romfs'):
     # 512 MiB NAND. A 256 MiB variant is not interchangeable with that chip ID.
     data=[r for r in records if r['name']=='nand_data' and
           r['start']*2048>=resource_bytes and (r['start']+r['count'])*2048<=512*1024**2]
-    if storage_kind=='yaffs' and profile['model']=='miwear.watch.n67cn':
+    if storage_kind=='yaffs' and profile['model']==N67_175_MODEL:
         config=[r for r in records if r['name']=='flash_config']
         if len(data)!=1 or ap['flash_bytes']!=8*1024**2:
             raise ValueError('Ambiguous N67 storage layout')
@@ -173,11 +175,13 @@ def board_profile(profile, resource_bytes, storage_kind='romfs'):
             evidence=dict(nand_data=data[0],config=config[0],nv='BES header USER_SEC_SIZE + FACT_SEC_SIZE',
                           touch='N67 .187 table at file 0x6777d4: IRQ76/reset77; power52 at 0x0c0caf84; runtime I2C5=0x40063000',
                           panel='N67 .187 power sequence 0x0c0caef0 and accepted ID in 0x0c0df760; TE47 requires runtime verification'))
-        if profile['id'] == N67_175_PROFILE:
+        actual_ap_sha256 = hashlib.sha256(ap_data).hexdigest()
+        if (uses_n67_175_layout(profile['id'], ap['sha256'])
+                or uses_n67_175_layout(profile['id'], actual_ap_sha256)):
             # .175 flash_config MTD entry at 0x567c28 and factory-address
             # literals in the NV record routines establish both disjoint extents.
             literals = (0x49bdb4, 0x49bea0, 0x49bf78)
-            if (ap['sha256'] != N67_175_AP or hashlib.sha256(ap_data).hexdigest() != N67_175_AP
+            if (ap['sha256'] != N67_175_AP or actual_ap_sha256 != N67_175_AP
                     or (config[0]['file_offset'], config[0]['start'], config[0]['count']) != (0x567c28, 992, 32)
                     or (int(ap['build']['USER_SEC_SIZE'], 0), int(ap['build']['FACT_SEC_SIZE'], 0)) != (0x2000, 0x2000)
                     or any(struct.unpack_from('<I', ap_data, at)[0] != 0x287fe000 for at in literals)):

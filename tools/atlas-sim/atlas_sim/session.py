@@ -820,8 +820,11 @@ class Simulator:
                 raise AtlasError("session_replaced", "Selected session was replaced before acquiring its lifecycle lock")
             yield current
 
-    def down(self, target=None, *, commit=False, discard=False, tail_frame=None, export_logs=None, timeout=60):
+    def down(self, target=None, *, commit=False, discard=False, tail_frame=None, export_logs=None, timeout=60,
+             expected_session=None):
         with self._locked_session(target) as item:
+            if expected_session is not None and self._session_key(item) != expected_session:
+                raise AtlasError("session_replaced", "Refusing to stop a different session")
             return self._down(item, commit, tail_frame, export_logs, timeout, discard=discard)
 
     def _down(self, item, commit, tail_frame, export_logs, timeout, *, discard=False):

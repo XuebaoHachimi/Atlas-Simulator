@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import re
 import time
@@ -9,6 +10,7 @@ import uuid
 
 from . import AtlasError, Deadline, atomic_output, open_regular, path, private_dir, write_json
 from . import gestures, logs, packages, vision
+from .client import is_uuid
 from .session import TMP_ROOT
 
 GEOMETRY = {"p67": (336, 480), "n67": (336, 480), "n66": (192, 490), "o66": (212, 520), "q66": (212, 520)}
@@ -246,8 +248,8 @@ def preflight(simulator, recipe):
     return config
 
 
-def _action(simulator, instance, step, timeout, output):
-    client = simulator.client(instance)
+def _action(simulator, session, step, timeout, output):
+    client = simulator.client_for(session)
     env = simulator.env
     kwargs = {key: value for key, value in step.items() if key not in {"action", "required", "timeout"}}
     action = step["action"]
@@ -283,7 +285,7 @@ def _action(simulator, instance, step, timeout, output):
     if action == "screenshot":
         return vision.capture(env, client, output, timeout=timeout, **kwargs)
     if action == "wait_log":
-        return logs.wait_log(client, simulator.status(instance, timeout), timeout=timeout, **kwargs)
+        return logs.wait_log(client, simulator.status_for(session, timeout), timeout=timeout, **kwargs)
     return getattr(gestures, action)(client, timeout=timeout, **kwargs)
 
 
@@ -314,23 +316,55 @@ def _row(simulator, config, device, directory, run_id):
     def option(key, default):
         return device.get(key, config.get(key, default))
 
-    def owned_session():
-        return next((item for item in simulator.registry.read()["sessions"].values()
-                     if item.get("instance_id") == result["instance_id"]), None)
+    def boot():
+        nonlocal original_session
+        receipt = simulator.up(name, timeout=min(deadline.check(), option("boot_timeout", 100)))
+        session = receipt["session"]
+        if (session.get("instance_id") != result["instance_id"] or not is_uuid(session.get("id"))
+                or not isinstance(session.get("session"), str) or not Path(session["session"]).is_absolute()):
+            raise AtlasError("session_unverified", "Matrix boot did not return the owned session identity")
+        original_session = dict(session)
+        result.update(session_id=session["id"], session_directory=session["session"])
+        return receipt
+
+    def active_session(*, allow_absent=False):
+        sessions = [item for item in simulator.registry.read()["sessions"].values()
+                    if item.get("instance_id") == result["instance_id"]]
+        if not sessions and allow_absent:
+            return None
+        if (len(sessions) != 1 or original_session is None
+                or _session_identity(sessions[0]) != _session_identity(original_session)):
+            raise AtlasError("session_replaced", "Matrix instance no longer owns the session returned by up")
+        return original_session
+
+    def settle():
+        if active_session(allow_absent=original_session is None) is not None:
+            stopped = step("stop_commit", lambda: _cleanup(
+                simulator, original_session, directory, option("cleanup_timeout", 60)))
+            if not stopped and result["steps"][-1]["error"]["code"] in {"session_not_found", "session_replaced"}:
+                return
+            if active_session(allow_absent=True) is not None:
+                step("stop_discard", lambda: simulator.down(
+                    original_session["session"], expected_session=_session_identity(original_session),
+                    discard=True, timeout=option("cleanup_timeout", 60)))
+                if active_session(allow_absent=True) is not None:
+                    return
+        result["reclaimed"] = step("reclaim_instance", lambda: _reclaim(simulator, result["instance_id"]))
 
     deadline = Deadline(option("timeout", 240))
     created = False
+    original_session = None
     try:
         result["freeBeforeBytes"] = _disk_space(simulator.env.library, directory, reserve=ROW_RESERVE)
         instance = simulator.instances.create(name, device["profile"], sync=False)
         created = True
         result["reclaimed"] = False
         result["instance_id"] = instance["uuid"]
-        booted = step("up", lambda: simulator.up(name, timeout=min(deadline.check(), option("boot_timeout", 100))))
+        booted = step("up", boot)
         if booted:
-            control = step("control", lambda: _control(simulator, name, model, deadline))
+            control = step("control", lambda: _control(simulator, active_session(), model, deadline))
             first_frame = step("first_frame", lambda: vision.wait_frame(
-                simulator.env, simulator.client(name), timeout=deadline.check(),
+                simulator.env, simulator.client_for(active_session()), timeout=deadline.check(),
                 output=directory / "first-frame.png", mask=True))
         else:
             control = first_frame = False
@@ -342,7 +376,7 @@ def _row(simulator, config, device, directory, run_id):
                 result["steps"].append({"step": spec["action"], "required": required, "ok": False,
                                         "status": "skipped", "reason": "prerequisite_failed"})
                 continue
-            passed = step(spec["action"], lambda: _action(simulator, name, spec,
+            passed = step(spec["action"], lambda: _action(simulator, active_session(), spec,
                           min(deadline.check(), spec.get("timeout", 60)), directory / f"step-{index:02d}.png"), required)
             if manager_install and passed:
                 result["manager_sha256"] = result["steps"][-1]["receipt"]["sha256"]
@@ -351,37 +385,41 @@ def _row(simulator, config, device, directory, run_id):
         result["steps"].append({"step": "orchestration", "required": True, **_error(error)})
     finally:
         if created:
-            if (session := owned_session()) is not None:
-                target = session.get("id") or session["session"]
-                step("stop_commit", lambda: _cleanup(simulator, target, directory, option("cleanup_timeout", 60)))
-                if owned_session() is not None:
-                    step("stop_discard", lambda: simulator.down(target, discard=True, timeout=option("cleanup_timeout", 60)))
-            result["reclaimed"] = step("reclaim_instance", lambda: _reclaim(simulator, result["instance_id"]))
+            try:
+                settle()
+            except (AtlasError, OSError) as error:
+                result["steps"].append({"step": "cleanup_identity", "required": True, **_error(error)})
         disk_after = step("disk_space", lambda: _disk_space(simulator.env.library, directory))
         result["diskVerified"] = "freeBeforeBytes" in result and disk_after
-        result["ok"] = "manager_sha256" in result and all(item["ok"] for item in result["steps"] if item["required"])
+        result["ok"] = result["reclaimed"] and "manager_sha256" in result and all(
+            item["ok"] for item in result["steps"] if item["required"])
         write_json(directory / "device.json", result)
     return result
 
 
-def _control(simulator, name, model, deadline):
-    state = simulator.status(name, deadline.check())
-    client = simulator.client(name)
+def _session_identity(session):
+    return session.get("id"), session.get("session")
+
+
+def _control(simulator, session, model, deadline):
+    state = simulator.status_for(session, deadline.check())
+    client = simulator.client_for(session)
     if state.get("hostProcessRunning") is not True or client.geometry != GEOMETRY[model]:
         raise AtlasError("control_unverified", "Control channel or display geometry did not match", receipt=state)
     return state
 
 
-def _cleanup(simulator, name, directory, timeout):
+def _cleanup(simulator, session, directory, timeout):
     deadline = Deadline(timeout)
+    arguments = {"commit": True, "export_logs": directory / "logs", "expected_session": _session_identity(session)}
     try:
-        result = simulator.down(name, commit=True, export_logs=directory / "logs", timeout=deadline.check())
+        result = simulator.down(session["session"], timeout=deadline.check(), **arguments)
     except AtlasError as error:
         if error.code != "bundled_input_error" or error.details.get("cleanup") != "reaped":
             raise
         # An APFS writeback can settle after the first post-exit hash. Retry
         # the same retained transaction once, preserving its original evidence.
-        result = simulator.down(name, commit=True, export_logs=directory / "logs", timeout=deadline.check())
+        result = simulator.down(session["session"], timeout=deadline.check(), **arguments)
     if result.get("status") == "not_started":
         return result
     if result.get("committed") is not True or result.get("cleanup") != "reaped":
@@ -431,9 +469,9 @@ def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
         raise AtlasError("invalid_jobs", "Atlas Hub acceptance requires --jobs 1", exit_code=2)
     output = path(output)
     output.mkdir(parents=True, exist_ok=True)
-    if any(output.iterdir()):
-        raise AtlasError("matrix_output_exists", "Matrix output must be an empty directory")
     with simulator.registry.library_lock("matrix-run"):
+        if any(output.iterdir()):
+            raise AtlasError("matrix_output_exists", "Matrix output must be an empty directory")
         try:
             config = preflight(simulator, recipe)
             free = _disk_space(simulator.env.library, output, reserve=ROW_RESERVE)
@@ -460,4 +498,4 @@ def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
                 (output / model).mkdir(mode=0o700, exist_ok=True)
                 write_json(output / model / "device.json", result)
             rows.append(result)
-    return _report(output, recipe, rows)
+        return _report(output, recipe, rows)

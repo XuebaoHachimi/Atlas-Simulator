@@ -57,3 +57,7 @@ class SessionAPI(Protocol):
     def poll(self) -> list[SessionEvent]:
         """Return only this backend's bounded events; no secret material."""
         ...
+
+    def is_queued(self, request_id: str) -> bool:
+        """Check whether a submission is still waiting for its first wire send."""
+        ...

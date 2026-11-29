@@ -24,7 +24,7 @@ from .instance_data import (validate_instance_images, instance_machine_options, 
                             instance_settings_options,
                             instance_settings_runtime, instance_settings_walk,
                             initialize_instance_nor, instance_nor_machine_options, instance_nor_result_geometry)
-from .virtual_peer.state import N67_175_AP, N67_175_PROFILE
+from .virtual_peer.state import N67_175_AP, uses_n67_175_layout
 
 
 QMP_START_SECONDS = 60
@@ -76,7 +76,8 @@ def validate_virtual_guest_identity(state, board, firmware_sha256, qemu_sha256):
     """
     if type(board) is not dict or state['profileID'] != board.get('profile_id'):
         raise ValueError('Virtual mode requires matching exact state/board profiles')
-    if state['profileID'] == N67_175_PROFILE and not (
+    if any(uses_n67_175_layout(state['profileID'], digest)
+           for digest in (firmware_sha256, board.get('ap_sha256'), state.get('apSHA256'))) and not (
             firmware_sha256 == board.get('ap_sha256') == state.get('apSHA256') == N67_175_AP):
         raise ValueError('N67 .175 virtual identity differs from the original AP SHA-256')
 
@@ -590,6 +591,7 @@ def main():
         with args.firmware.open('rb') as original_stream:
             original_input_sha256 = hashlib.file_digest(original_stream, 'sha256').hexdigest()
     boot_ap_sha256 = original_input_sha256
+    boot_ap_bytes = firmware_bytes if instance_nor is not None else None
     skip_binding_applied = False
     if args.resource and not args.resource.is_file():
         parser.error(f'Resource image missing: {args.resource}')
@@ -637,7 +639,7 @@ def main():
             from .virtual_peer.state import boot_properties
             guest_properties = boot_properties(virtual_state)
         try:
-            original_image = args.firmware.read_bytes()
+            original_image = firmware_bytes if firmware_bytes is not None else args.firmware.read_bytes()
             if hashlib.sha256(original_image).hexdigest() != original_input_sha256:
                 raise ValueError('Original firmware changed while preparing the local boot copy')
             image = local_boot_image(original_image, guest_properties)
@@ -649,6 +651,7 @@ def main():
             boot_firmware.chmod(0o600)
             stream.write(image)
         args.firmware = boot_firmware
+        boot_ap_bytes = image
         boot_ap_sha256 = hashlib.sha256(image).hexdigest()
         skip_binding_applied = True
         print('P65 local OOBE properties prepared in /etc/build.prop (boot copy; original firmware unchanged).', flush=True)
@@ -701,9 +704,30 @@ def main():
     tap_index = 0
     registers = qmp_error = guest_status = scb = None
     diagnostic_errors = []
+    virtual_peer_shutdown = None
+    def close_virtual_peer():
+        nonlocal virtual_peer_shutdown
+        if virtual_peer_shutdown is not None:
+            return
+        try:
+            virtual_peer_shutdown = virtual_peer.close()
+        except (OSError, RuntimeError):
+            virtual_peer_shutdown = virtual_peer.close_result or 'close-failed'
+            diagnostic_errors.append('Virtual peer shutdown failed')
+        if virtual_peer_shutdown == 'timeout':
+            diagnostic_errors.append('Virtual peer HCI drain timed out before EOF')
+
     frame_file = logdir / 'lcd-frame.raw'
     with tempfile.TemporaryDirectory(prefix='q66-qmp-') as temporary, ExitStack() as cleanup:
         qmp_path = Path(temporary) / 'qmp.sock'
+        kernel_path = args.firmware
+        if boot_ap_bytes is not None:
+            # QEMU opens -kernel later. Pin it to the bytes used for NOR
+            # validation and any intentional boot-copy transformation.
+            kernel_path = Path(temporary) / 'boot-ap.bin'
+            fd = os.open(kernel_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(boot_ap_bytes)
         machine = board.get('machine', 'best1503')
         isolated_p65 = machine == 'azki-p65'
         # Generic BEST1503 consumes board geometry as QOM properties. The
@@ -714,7 +738,7 @@ def main():
         if args.bluetooth == 'virtual':
             from .virtual_peer.service import PeerService
             virtual_peer = PeerService(temporary,logdir,virtual_state,args.virtual_peer_output,args.virtual_peer_state_sha256).start()
-            cleanup.callback(virtual_peer.close)
+            cleanup.callback(close_virtual_peer)
             radio_socket = virtual_peer.hci_path
             machine += ',bt-hci-chardev=radio'
         elif args.bluetooth == 'bluez':
@@ -781,7 +805,7 @@ def main():
         if args.lcd_frame_capture:
             machine += ',lcd-frame-file=' + str(frame_file).replace(',', ',,')
         command = [str(args.qemu), '-M', machine, '-display', display_backend,
-                   '-monitor', 'none', '-no-reboot', '-kernel', str(args.firmware),
+                   '-monitor', 'none', '-no-reboot', '-kernel', str(kernel_path),
                    '-qmp', f'unix:{qmp_path},server=on,wait=off',
                    '-d', 'in_asm,int,unimp,guest_errors' if args.trace else 'guest_errors', '-D', str(logdir / 'qemu.log')]
         if args.bluetooth != 'reject':
@@ -1068,8 +1092,7 @@ def main():
                 # QEMU can still emit H4 traffic between SIGINT and QMP quit.
                 # Keep its receive endpoint available until the core exits.
                 if virtual_peer is not None:
-                    try: virtual_peer.close()
-                    except (OSError,RuntimeError): diagnostic_errors.append('Virtual peer shutdown failed')
+                    close_virtual_peer()
                     shutdown_phase('peer-closed')
                 if connection is not None:
                     try:
@@ -1309,6 +1332,7 @@ def main():
               'bluetooth_real_phone_pairing_verified': False,
               'virtual_peer_state': virtual_peer.state_receipt() if virtual_peer is not None else None,
               'virtual_peer_error': virtual_peer.failure if virtual_peer is not None else None,
+              'virtual_peer_shutdown': virtual_peer_shutdown,
               'resource_image': str(args.resource.resolve()) if args.resource else None,
               'data_image': (instance_storage['dataImage'] if instance_storage else
                              str(args.data_image.resolve()) if args.data_image else None),

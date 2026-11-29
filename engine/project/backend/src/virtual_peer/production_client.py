@@ -60,13 +60,18 @@ class GuestOperations:
     def operation_status(self, operation_id):
         if not self.operation or operation_id != self.operation['operationID']:
             raise ValueError('unknown operation for this instance')
-        if self.operation['phase'] == 'readback-persistence-failed':
+        if self.readback_pending:
             self._persist_quickapp_readback()
         return {**self.status()['operation'], 'receipt': copy.deepcopy(self.receipt)}
 
     def last_receipt(self, operation_id):
-        self.operation_status(operation_id)
+        if not self.operation or operation_id != self.operation['operationID']:
+            raise ValueError('unknown operation for this instance')
         return copy.deepcopy(self.receipt)
+
+    @property
+    def readback_pending(self):
+        return self.operation is not None and self.operation['phase'] == 'readback-persistence-failed'
 
     def _current(self):
         status = self.api.status()
@@ -86,7 +91,7 @@ class GuestOperations:
     def _begin(self, expected_session_id, expected_generation):
         if self.operation and self.operation['state'] == 'running':
             raise ValueError('another operation owns the instance business queue')
-        if self.operation and self.operation['phase'] == 'readback-persistence-failed':
+        if self.readback_pending:
             raise ValueError('retry the confirmed quickapp readback before starting another operation')
         identity = self._current()
         if type(expected_generation) is not int or identity[:2] != (expected_session_id, expected_generation):

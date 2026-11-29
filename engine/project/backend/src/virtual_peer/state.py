@@ -20,6 +20,7 @@ import uuid
 PROFILE = 'q66@4.100.177'
 AP_SHA256 = 'ff74c6f467529963b6afd40669437d8ec39a02e48c10d0893739847b3ba3dc2b'
 N67_175_PROFILE = 'miwear.watch.n67cn@3.1.175@a8274e4cb29c'
+N67_175_MODEL = 'miwear.watch.n67cn'
 N67_175_AP = '4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b'
 INPUT_NAME = 'virtual-peer-state.json'
 OUTPUT_NAME = 'virtual-peer-state.pending.json'
@@ -74,6 +75,13 @@ PROFILE_DESCRIPTORS = MappingProxyType({identity: _descriptor(identity, ap, mode
 
 # Any firmware build of these families: "<model>@<version>@<OTA SHA prefix>".
 _FIRMWARE_PROFILE = re.compile(r'(miwear\.watch\.(n66|n67|o66|p65|p67|q65|q66)[a-z]{0,8})@[0-9][0-9.]{0,31}@[0-9a-f]{12}')
+
+def uses_n67_175_layout(profile_id, ap_sha256):
+    """Select exact-layout checks for the fixed ID or an import of the same AP."""
+    if profile_id == N67_175_PROFILE:
+        return True
+    match = _FIRMWARE_PROFILE.fullmatch(profile_id) if isinstance(profile_id, str) else None
+    return ap_sha256 == N67_175_AP and match is not None and match.group(1) == N67_175_MODEL
 
 
 def descriptor_for(profile_id, ap_sha256=None):

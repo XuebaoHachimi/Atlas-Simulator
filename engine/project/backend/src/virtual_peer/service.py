@@ -178,7 +178,11 @@ class PeerService:
         self.tx = bytearray()
         self.stop = threading.Event()
         self.shutting_down = threading.Event()
+        self.hci_lifecycle = threading.Lock()
+        self.hci_was_open = False
         self.hci_closed = threading.Event()
+        self.hci_close_reason = None
+        self.close_result = None
         self.hci_write_closed = False
         self.core_ready = threading.Event()
         self.thread = None
@@ -305,6 +309,8 @@ class PeerService:
 
     def _dispatch_external(self, value):
         command = value['command']
+        if command in ('external-open', 'external-reconnect', 'external-close') and self.operations.readback_pending:
+            raise ValueError('Guest installation readback must be persisted before bridge handoff')
         if command == 'external-open':
             if self.external is not None: raise ValueError('External bridge already open')
             if self.connection is None: raise ValueError('Guest HCI transport is not ready')
@@ -465,7 +471,23 @@ class PeerService:
         connection.close()
 
     def begin_shutdown(self):
-        self.shutting_down.set()
+        with self.hci_lifecycle:
+            self.shutting_down.set()
+
+    def _register_hci(self, client, pid):
+        if not self.core_ready.wait(2) or pid != self.core_pid:
+            raise ValueError('Unexpected guest HCI peer')
+        with self.hci_lifecycle:
+            if self.shutting_down.is_set() or self.connection is not None:
+                raise ValueError('Unexpected guest HCI peer')
+            client.setblocking(False)
+            self.selector.register(client, selectors.EVENT_READ, 'hci')
+            self.connection = client
+            self.hci_was_open = True
+            self.hci_closed.clear()
+            self.hci_close_reason = None
+            self.hci_write_closed = False
+        self._log('transport connected; awaiting bind info')
 
     def _flush_hci(self):
         try:
@@ -481,6 +503,7 @@ class PeerService:
             self.tx.clear()
 
     def _read_hci(self, connection):
+        close_reason = 'eof'
         try:
             data = connection.recv(4096)
         except BlockingIOError:
@@ -489,6 +512,7 @@ class PeerService:
             if not self.shutting_down.is_set():
                 raise
             data = b''
+            close_reason = 'reset'
         if data:
             self._send(self.protocol.feed(data))
             return
@@ -499,6 +523,7 @@ class PeerService:
         self._drop(connection)
         self.connection = None
         self.tx.clear()
+        self.hci_close_reason = close_reason
         self.hci_closed.set()
 
     def _run(self):
@@ -511,11 +536,11 @@ class PeerService:
                         self._send(self.external.tick(guest_now))
                         self._save_external_bond()
                     else:
+                        if self.external is not None: self.external.tick()
                         self._send(self.central.tick(guest_now))
                         while self.central.auth_events:
                             self._log('auth ' + json.dumps(self.central.auth_events.popleft(), separators=(',', ':')))
                         if self.external is None: self.operations.tick()
-                        else: self.external.tick()
                     phase = self._phase()
                     operation = self.operations.status()["operation"]
                     log_state = (phase, operation.get("kind") if operation else None, operation.get("phase") if operation else None, self.central.state, self.central.auth_stage, self.controller.generation)
@@ -534,14 +559,7 @@ class PeerService:
                         try:
                             uid,pid = peer_identity(client)
                             if kind == 'hci-listener':
-                                if (self.shutting_down.is_set() or not self.core_ready.wait(2)
-                                        or pid != self.core_pid or self.connection is not None):
-                                    raise ValueError('Unexpected guest HCI peer')
-                                client.setblocking(False); self.connection = client
-                                self.hci_closed.clear()
-                                self.hci_write_closed = False
-                                self._log('transport connected; awaiting bind info')
-                                self.selector.register(client,selectors.EVENT_READ,'hci')
+                                self._register_hci(client, pid)
                             else:
                                 if len(self.clients)>=2: raise ValueError('Peer client bound')
                                 client.setblocking(False)
@@ -579,12 +597,17 @@ class PeerService:
             self.central.business.invalidate(self.controller.generation)
             for client in list(self.clients): self._drop(client)
             if self.connection: self._drop(self.connection); self.connection=None
-            self.hci_closed.set()
 
-    def close(self):
-        if self.closed: return
-        if self.shutting_down.is_set() and self.connection is not None:
-            self.hci_closed.wait(.25)
+    def close(self, *, drain_timeout=2.5):
+        if self.closed: return self.close_result
+        self.close_result = 'not-requested'
+        if self.shutting_down.is_set():
+            if not self.hci_was_open:
+                self.close_result = 'not-connected'
+            elif self.hci_closed.wait(drain_timeout):
+                self.close_result = self.hci_close_reason
+            else:
+                self.close_result = 'timeout'
         self.stop.set(); self.core_ready.set()
         if self.thread:
             self.thread.join(2.5)
@@ -601,3 +624,4 @@ class PeerService:
                 info = path.lstat()
                 if (info.st_dev,info.st_ino) == identity: path.unlink()
             except FileNotFoundError: pass
+        return self.close_result

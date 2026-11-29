@@ -26,6 +26,7 @@ class PackageBridge:
         self.pending = set()
         self.events = deque()
         self.ready_pending = False
+        self.ready_request_id = None
         status = self._ready()
         limit = wire.INTERCONNECT_SEND_BYTES
         overhead = len(wire.interconnect_request(self.package, self.fingerprint, bytes(limit))) - limit
@@ -60,11 +61,15 @@ class PackageBridge:
     def _flush_ready_announcement(self):
         if not self.ready_pending:
             return
+        if self.ready_request_id is not None and self.api.is_queued(self.ready_request_id):
+            self.ready_pending = False
+            return
         # Readiness belongs to this authenticated package lease. Its transport
         # ACK is internal; it cannot satisfy a caller's 20/8 send receipt.
         try:
-            self.api.submit(1, 2, wire.interconnect_phone_ready(self.package, self.fingerprint),
-                            expected_generation=self.generation)
+            self.ready_request_id = self.api.submit(
+                1, 2, wire.interconnect_phone_ready(self.package, self.fingerprint),
+                expected_generation=self.generation)
         except SubmissionQueueFull:
             return
         self.ready_pending = False

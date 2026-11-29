@@ -60,7 +60,10 @@ final class SimulatorGuestOperationsModel {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var pollGeneration = 0
 
-    var isBusy: Bool { isRequestInFlight || isResolvingCompletion || operationState == "running" }
+    var isBusy: Bool {
+        isRequestInFlight || isResolvingCompletion || operationState == "running"
+            || operationPhase == "readback-persistence-failed"
+    }
     var canConnect: Bool {
         isAvailable && identity != nil && !isBusy && !isAuthenticated
     }
@@ -172,8 +175,9 @@ final class SimulatorGuestOperationsModel {
                 isResolvingCompletion = true
                 let response = try await command("guest-operation", arguments)
                 guard token == revision, readToken == pollRevision, identity == boundIdentity, !Task.isCancelled else { return }
-                try applyCompletion(response, operationID: id)
-                completedOperationID = id
+                if try applyCompletion(response, operationID: id) {
+                    completedOperationID = id
+                }
                 isResolvingCompletion = false
             }
             if canRefresh, let kind = PackageKind.allCases.first(where: { !inventoryAttempted.contains($0) }) {
@@ -286,31 +290,55 @@ final class SimulatorGuestOperationsModel {
                   let state = operation["state"]?.string, ["running", "completed", "failed"].contains(state) else {
                 throw Self.invalid("设备操作状态无效")
             }
+            let awaitingVerifiedReadback = operationID == id && state == "completed"
+                && operationPhase == "readback-persistence-failed"
             operationID = id; operationKind = kind; operationState = state
             operationPackageKind = try Self.packageKind(operation, field: kind == "inventory" ? "inventoryKind" : "packageKind")
             operationPackageID = operation["packageID"]?.string
-            operationPhase = operation["phase"]?.string
+            if !awaitingVerifiedReadback { operationPhase = operation["phase"]?.string }
             acknowledgedSegments = Self.integer(operation["acknowledgedSegments"]) ?? 0
             if state == "failed" { errorMessage = operation["error"]?.string ?? "设备操作失败" }
         }
     }
 
-    private func applyCompletion(_ response: SimulatorJSON, operationID id: String) throws {
+    private func applyCompletion(_ response: SimulatorJSON, operationID id: String) throws -> Bool {
         guard response["operationID"]?.string == id,
               response["kind"]?.string == operationKind, response["state"]?.string == operationState,
               let receipt = response["receipt"], receipt["operationID"]?.string == id,
               receipt["backendKind"]?.string == "guest" else { throw Self.invalid("设备操作结果未通过核对") }
         guard operationState == "completed", receipt["state"]?.string == "completed" else {
             errorMessage = receipt["error"]?.string ?? errorMessage ?? "设备操作失败"
-            return
+            return true
         }
         switch operationKind {
         case "install":
             let kind = try confirmedPackageKind(response, receipt: receipt, field: "packageKind")
             guard receipt["guestInstallerAccepted"]?.bool == true else { throw Self.invalid("设备尚未确认安装") }
+            if kind == .quickapp {
+                guard receipt["guestInstalled"]?.bool == true, let readback = receipt["inventoryReadback"],
+                      let package = readback["package_name"]?.string, !package.isEmpty,
+                      let version = Self.integer(readback["version_code"]),
+                      let fingerprint = readback["actual_fingerprint"]?.string, !fingerprint.isEmpty else {
+                    throw Self.invalid("设备应用库存读回无效")
+                }
+                if response["phase"]?.string == "readback-persistence-failed" {
+                    guard receipt["readbackPersistence"]?["state"]?.string == "failed" else {
+                        throw Self.invalid("应用回执状态无效")
+                    }
+                    operationPhase = "readback-persistence-failed"
+                    errorMessage = nil
+                    resultMessage = "设备已安装，回执待保存"
+                    return false
+                }
+                guard let saved = receipt["readbackReceipt"], saved["operationID"]?.string == id,
+                      saved["package_name"]?.string == package, Self.integer(saved["version_code"]) == version,
+                      saved["actual_fingerprint"]?.string == fingerprint else {
+                    throw Self.invalid("应用安装回执未通过核对")
+                }
+                operationPhase = response["phase"]?.string
+                errorMessage = nil
+            }
             resultMessage = kind == .quickapp ? "应用已安装" : "表盘已安装"
-            // The standard guest installer terminal is authoritative. Inventory
-            // is optional display data, not an additional installation gate.
             if let entries = receipt["afterInventory"], entries != .null {
                 do { try applyInventory(entries, kind: kind) }
                 catch { errorMessage = "库存读取失败：\(error.localizedDescription)" }
@@ -345,6 +373,7 @@ final class SimulatorGuestOperationsModel {
             resultMessage = "应用已卸载"
         default: throw Self.invalid("设备操作类型无效")
         }
+        return true
     }
 
     private func applyInventory(_ value: SimulatorJSON?, kind: PackageKind) throws {
