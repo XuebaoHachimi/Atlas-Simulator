@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from .virtual_peer.state import N67_175_AP, N67_175_PROFILE
 
 
 def _private_image(path, expected_size, expected_sha):
@@ -144,6 +145,9 @@ def validate_nor_geometry(board, *, ap_sha256=None, ap_bytes=None):
             or profile != board.get('profile_id')
             or type(digest) is not str or not re.fullmatch('[0-9a-f]{64}', digest)):
         raise ValueError('NOR descriptor does not match the exact profile/AP identity')
+    if profile == N67_175_PROFILE and (digest != N67_175_AP
+            or (ap_sha256 is not None and ap_sha256 != digest)):
+        raise ValueError('N67 .175 NOR descriptor differs from the original AP SHA-256')
     numbers = required - {'profileID', 'apSHA256'}
     if any(type(descriptor[k]) is not int for k in numbers | (set(descriptor) & config)):
         raise ValueError('NOR descriptor geometry must use integer byte counts')
@@ -178,10 +182,12 @@ def validate_nor_geometry(board, *, ap_sha256=None, ap_bytes=None):
     return dict(descriptor)
 
 
-def validate_instance_nor(path, sha256, initialize, board, nand):
+def validate_instance_nor(path, sha256, initialize, board, nand, *, ap_sha256=None, ap_bytes=None):
     if type(initialize) is not bool or not path or not sha256 or nand is None:
         raise ValueError('NOR requires a complete NAND transaction and explicit initialization mode')
-    descriptor = validate_nor_geometry(board)
+    descriptor = validate_nor_geometry(board, ap_sha256=ap_sha256, ap_bytes=ap_bytes)
+    if descriptor['profileID'] == N67_175_PROFILE and ap_sha256 is None:
+        raise ValueError('N67 .175 NOR requires the original AP SHA-256')
     size = descriptor['bytes']
     path = Path(_private_image(path, size, sha256))
     if path != Path(nand['dataImage']).parent / 'nor-config.bin':

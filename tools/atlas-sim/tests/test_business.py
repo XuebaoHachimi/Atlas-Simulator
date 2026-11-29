@@ -1,4 +1,6 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -6,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 import uuid
@@ -65,6 +68,36 @@ class PackageTests(unittest.TestCase):
     def _operation(self, kind, **fields):
         return {"kind": kind, "operationID": self.operation, "state": "completed", "receipt": {
             "backendKind": "guest", "operationID": self.operation, "state": "completed", **fields}}
+
+    def test_install_rejects_bytes_changed_after_preflight_before_guest_submission(self):
+        expected = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        self.source.write_bytes(b"tamper payload")
+        actual = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        with patch.object(self.client, "request", side_effect=self._connected()) as request:
+            with self.assertRaises(AtlasError) as caught:
+                packages.install(self.env, self.client, self.source, expected_sha256=expected)
+        self.assertEqual(caught.exception.code, "package_digest_mismatch")
+        self.assertEqual(caught.exception.details, {"expectedSha256": expected, "actualSha256": actual})
+        self.assertEqual([call.args[0] for call in request.call_args_list], ["status", "guest-status", "status"])
+        self.assertEqual(list((self.session / "incoming").iterdir()), [])
+
+    def test_cli_receipt_keeps_confirmed_install_when_only_readback_persistence_fails(self):
+        self.source = self.source.with_suffix(".rpk")
+        self.source.write_bytes(b"package")
+        inventory = {"package_name": "com.example.app", "version_code": 17, "actual_fingerprint": "ab12"}
+        terminal = self._operation("install", guestInstallerAccepted=True, guestInstalled=True, packageKind="quickapp",
+                                   inventoryReadback=inventory, readbackPersistence={"state": "failed"})
+        terminal["phase"] = "readback-persistence-failed"
+        with patch.object(self.client, "request",
+                          side_effect=[*self._connected(), {"operationID": self.operation}, terminal]) as request:
+            with self.assertRaises(AtlasError) as caught:
+                packages.install(self.env, self.client, self.source)
+        failure = caught.exception
+        self.assertEqual(failure.code, "guest_readback_persistence_failed")
+        self.assertEqual(failure.details["operationID"], self.operation)
+        self.assertTrue(failure.details["receipt"]["guestInstalled"])
+        self.assertEqual(failure.details["receipt"]["inventoryReadback"], inventory)
+        self.assertEqual([call.args[0] for call in request.call_args_list].count("guest-install"), 1)
 
     def test_stage_auth_install_and_select_terminal_receipts(self):
         calls = []
@@ -266,7 +299,7 @@ class MatrixMcpTests(unittest.TestCase):
             sim = simulator_at(root)
             rows = [{"model": model, "profile": "miwear.watch." + model + "cn@1.0.0@0123456789ab",
                      "firmware": firmware, "ap_sha256": digest, "build_id": build,
-                     "steps": [{"action": "tap", "x": 1, "y": 1}]}
+                     "steps": [{"action": "pkg_install", "file": "manager.bin", "expected_sha256": "a" * 64}]}
                     for model, (firmware, digest, build, _) in matrix.TARGETS.items()]
             sim.env.library.mkdir(mode=0o700)
             cleaned = []
@@ -285,10 +318,11 @@ class MatrixMcpTests(unittest.TestCase):
             def do_action(_sim, name, *_args):
                 if name.endswith("-n66"):
                     raise AtlasError("timeout", "Timed out", exit_code=3)
-                return {"completed": True}
+                return {"status": "completed", "sha256": "a" * 64}
 
-            def cleanup(_sim, name, *_args):
-                item = sim.registry.read()["sessions"][name]
+            def cleanup(_sim, session_id, *_args):
+                item = sim.registry.session(session_id)
+                self.assertEqual(item["id"], session_id)
                 cleaned.append(item["instance_id"])
                 sim.registry.remove_session(item)
                 return {"committed": True}
@@ -307,6 +341,10 @@ class MatrixMcpTests(unittest.TestCase):
             self.assertTrue(all(row["reclaimed"] and row["diskVerified"] for row in result["devices"]))
             self.assertFalse(sim.registry.read()["instances"])
             self.assertEqual([row["model"] for row in result["devices"] if not row["ok"]], ["n66"])
+            for row in result["devices"]:
+                install = next(step for step in row["steps"] if step["step"] == "pkg_install")
+                self.assertTrue(install["required"])
+                self.assertEqual(row.get("manager_sha256"), "a" * 64 if row["ok"] else None)
             self.assertTrue((root / "out/report.md").is_file())
             self.assertTrue((root / "out/summary.json").is_file())
 
@@ -401,6 +439,7 @@ class MatrixMcpTests(unittest.TestCase):
             def worker(_sim, config, row, output, run_id):
                 self.assertTrue((sim.env.library / "instances").is_dir())
                 self.assertEqual({p.name for p in (sim.env.library / ".storage/erased").iterdir()}, {"8", "96"})
+                self.assertEqual(row["steps"][0]["expected_sha256"], package_digest)
                 return {"model": row["model"], "ok": True, "reclaimed": True, "diskVerified": True,
                         "steps": [{"step": "mock", "ok": True}]}
 
@@ -413,6 +452,13 @@ class MatrixMcpTests(unittest.TestCase):
                 self.assertEqual(matrix.run(sim, recipe, root / "preflight", preflight_only=True)["status"], "preflight_passed")
                 workers.assert_not_called()
                 storage.erased_template.assert_not_called()
+                rows[0]["steps"][0]["required"] = False
+                write_json(recipe, {"version": 2, "devices": rows})
+                optional = matrix.run(sim, recipe, root / "rejected-optional")
+                self.assertIn("manager installation must be required", optional["preflight"]["failures"][0]["message"])
+                workers.assert_not_called()
+                del rows[0]["steps"][0]["required"]
+                write_json(recipe, {"version": 2, "devices": rows})
                 ap_images[rows[1]["profile"]].write_bytes(b"o67")
                 rejected = matrix.run(sim, recipe, root / "rejected")
                 self.assertEqual(rejected["preflight"]["failures"][0]["code"], "profile_mismatch")
@@ -422,6 +468,100 @@ class MatrixMcpTests(unittest.TestCase):
             self.assertTrue(result["ok"], result)
             self.assertEqual(workers.call_count, 5)
             self.assertEqual(storage.erased_template.call_count, 2)
+
+    def test_matrix_install_passes_preflight_digest_and_rejects_receipt_for_different_bytes(self):
+        sim = MagicMock()
+        spec = {"action": "pkg_install", "file": "manager.bin", "expected_sha256": "a" * 64}
+        with patch.object(packages, "install", return_value={"status": "completed", "sha256": "b" * 64}) as install:
+            with self.assertRaises(AtlasError) as caught:
+                matrix._action(sim, "instance", spec, 10, None)
+        self.assertEqual(caught.exception.code, "install_unverified")
+        install.assert_called_once_with(sim.env, sim.client.return_value, "manager.bin", timeout=10,
+                                        expected_sha256="a" * 64)
+
+    def test_manager_failure_cannot_pass_row_even_with_optional_flag(self):
+        with fixture() as directory:
+            identifier = str(uuid.uuid4())
+            sim = MagicMock()
+            sim.env.library = Path(directory)
+            sim.instances.create.return_value = {"uuid": identifier}
+            sim.up.return_value = {}
+            sim.registry.read.return_value = {"sessions": {}}
+            sim.delete_instance.return_value = {"status": "deleted", "instance_id": identifier}
+            device = {"model": "p67", "profile": "mock-p67", "firmware": "3.101.043",
+                      "ap_sha256": "a" * 64, "build_id": 5, "steps": [
+                          {"action": "pkg_install", "file": "manager.bin", "expected_sha256": "b" * 64,
+                           "required": False}]}
+            with patch.object(matrix, "_disk_space", return_value={}), patch.object(matrix, "_control", return_value={}), \
+                    patch.object(matrix.vision, "wait_frame", return_value={}), \
+                    patch.object(matrix, "_action", side_effect=AtlasError("install_unverified", "No receipt")):
+                row = matrix._row(sim, {}, device, Path(directory) / "p67", "test")
+            self.assertTrue(row["reclaimed"])
+            self.assertTrue(row["diskVerified"])
+            install = next(step for step in row["steps"] if step["step"] == "pkg_install")
+            self.assertTrue(install["required"])
+            self.assertFalse(install["ok"])
+            self.assertFalse(row["ok"])
+            self.assertNotIn("manager_sha256", row)
+
+    def test_matrix_reclaims_original_uuid_after_alias_reuse(self):
+        with fixture() as directory:
+            sim = simulator_at(Path(directory).resolve())
+            profile = "miwear.watch.p67cn@3.101.043@a4ce85647786"
+            name = "matrix-test-p67"
+            original = sim.instances.create(name, profile, sync=False)
+            stored = sim.env.library / "instances"
+            (stored / original["uuid"]).mkdir(mode=0o700, parents=True)
+            with sim.registry.edit() as data:
+                row = data["instances"].pop(name)
+                data["instances"]["original-copy"] = {**row, "alias": "original-copy"}
+            replacement = sim.instances.create(name, profile, sync=False)
+            other = stored / replacement["uuid"]
+            other.mkdir(mode=0o700)
+            (other / "keep").write_bytes(b"replacement")
+            deleted = matrix._reclaim(sim, original["uuid"])
+            self.assertEqual(deleted["instance_id"], original["uuid"])
+            self.assertFalse((stored / original["uuid"]).exists())
+            self.assertEqual((other / "keep").read_bytes(), b"replacement")
+            self.assertEqual(sim.registry.instance(name)["uuid"], replacement["uuid"])
+            uuid_alias = sim.instances.create(original["uuid"], profile, sync=False)
+            with self.assertRaises(AtlasError) as caught:
+                matrix._reclaim(sim, original["uuid"])
+            self.assertEqual(caught.exception.code, "instance_not_found")
+            self.assertEqual(sim.registry.instance(original["uuid"])["uuid"], uuid_alias["uuid"])
+
+    def test_matrix_lock_serializes_different_homes_using_one_library(self):
+        with fixture() as directory:
+            root = Path(directory).resolve()
+            first = simulator_at(root)
+            second = type(first)(replace(first.env, home=root / "other-registry"), AppStore(root / "other-app"))
+            entered, released, waiting, other_entered = (threading.Event() for _ in range(4))
+            def preflight(simulator, _recipe):
+                if simulator is first:
+                    entered.set()
+                    self.assertTrue(released.wait(5))
+                else:
+                    other_entered.set()
+                return {"devices": []}
+            def run_second():
+                waiting.set()
+                return matrix.run(second, root / "recipe", root / "second", preflight_only=True)
+            with patch.object(matrix, "preflight", side_effect=preflight), patch.object(matrix, "_disk_space", return_value={}), \
+                    ThreadPoolExecutor(max_workers=2) as pool:
+                running = pool.submit(matrix.run, first, root / "recipe", root / "first", preflight_only=True)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    blocked = pool.submit(run_second)
+                    self.assertTrue(waiting.wait(3))
+                    self.assertFalse(other_entered.wait(.2))
+                    locks = list((first.env.library / ".storage").glob(".lock-*"))
+                    self.assertEqual(len(locks), 1)
+                    self.assertEqual(locks[0].stat().st_mode & 0o777, 0o600)
+                finally:
+                    released.set()
+                self.assertTrue(running.result(timeout=3)["ok"])
+                self.assertTrue(blocked.result(timeout=3)["ok"])
+                self.assertTrue(other_entered.is_set())
 
     def test_runtime_and_mcp_ignore_custom_pythonpath_and_site_hooks(self):
         with fixture() as directory:

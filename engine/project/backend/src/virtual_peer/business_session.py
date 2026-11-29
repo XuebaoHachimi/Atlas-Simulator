@@ -7,7 +7,7 @@ this module owns per-message encryption and application event delivery.
 from collections import deque
 import secrets
 from .auth_crypto import AESModes
-from .session_api import SessionStatus, SessionEvent
+from .session_api import SessionStatus, SessionEvent, SubmissionQueueFull
 
 
 class SessionView:
@@ -62,7 +62,7 @@ class BusinessChannel:
             raise ValueError('Business channel/opcode not allowed')
         if not isinstance(payload,bytes) or not 1<=len(payload)<=self.mps-2:
             raise ValueError('Business message exceeds negotiated SAR bound')
-        if len(self.queue)+len(self.inflight)>=8:raise ValueError('Business submission queue bound')
+        if len(self.queue)+len(self.inflight)>=8:raise SubmissionQueueFull('Business submission queue bound')
         self.counter+=1;request_id=f'{self.generation}:{self.counter}'
         self.queue.append((request_id,channel,opcode,payload))
         return request_id

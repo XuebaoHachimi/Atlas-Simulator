@@ -23,8 +23,8 @@ from .instance_data import (validate_instance_images, instance_machine_options, 
                             load_instance_settings, apply_instance_settings, read_instance_properties,
                             instance_settings_options,
                             instance_settings_runtime, instance_settings_walk,
-                            initialize_instance_nor, instance_nor_machine_options, validate_nor_geometry,
-                            instance_nor_result_geometry)
+                            initialize_instance_nor, instance_nor_machine_options, instance_nor_result_geometry)
+from .virtual_peer.state import N67_175_AP, N67_175_PROFILE
 
 
 QMP_START_SECONDS = 60
@@ -72,11 +72,13 @@ def firmware_provenance(original_sha256, boot_sha256, *, skip_binding_applied):
 def validate_virtual_guest_identity(state, board, firmware_sha256, qemu_sha256):
     """Match the synthetic identity to the explicitly selected board profile.
 
-    Firmware/core digests are descriptive metadata. Geometry and the synthetic
-    state's private handoff are checked separately; neither uses a code allowlist.
+    The N67 .175 configuration journal is specific to the measured original AP.
     """
     if type(board) is not dict or state['profileID'] != board.get('profile_id'):
         raise ValueError('Virtual mode requires matching exact state/board profiles')
+    if state['profileID'] == N67_175_PROFILE and not (
+            firmware_sha256 == board.get('ap_sha256') == state.get('apSHA256') == N67_175_AP):
+        raise ValueError('N67 .175 virtual identity differs from the original AP SHA-256')
 
 
 def validate_p65_geometry(board):
@@ -417,7 +419,6 @@ def main():
     args = parser.parse_args()
     virtual_state = virtual_peer = None
     firmware_bytes = args.firmware.read_bytes() if args.board_profile or args.bluetooth == 'virtual' else None
-    firmware_sha256 = None  # Startup geometry validation does not require a content allowlist.
     original_input_sha256 = hashlib.sha256(firmware_bytes).hexdigest() if firmware_bytes is not None else None
     virtual_requested = any((args.virtual_peer_state,args.virtual_peer_state_sha256,args.virtual_peer_output))
     if args.bluetooth == 'virtual':
@@ -455,7 +456,7 @@ def main():
                 parser.error(str(error))
         if virtual_state is not None:
             try:
-                validate_virtual_guest_identity(virtual_state, board, firmware_sha256,
+                validate_virtual_guest_identity(virtual_state, board, original_input_sha256,
                                                 board.get('qemu_sha256'))
             except (ValueError, OSError) as error:
                 parser.error(str(error))
@@ -477,9 +478,9 @@ def main():
         if args.factory_image or not args.board_profile:
             parser.error('NOR transaction excludes factory input and requires a board identity')
         try:
-            validate_nor_geometry(board, ap_sha256=firmware_sha256, ap_bytes=len(firmware_bytes))
             instance_nor = validate_instance_nor(args.instance_nor_image, args.instance_nor_sha256,
-                                                 args.instance_nor_initialize, board, instance_storage)
+                                                 args.instance_nor_initialize, board, instance_storage,
+                                                 ap_sha256=original_input_sha256, ap_bytes=len(firmware_bytes))
             if board.get('instance_nor') != instance_nor:
                 parser.error('NOR differs from board transaction identity')
         except (ValueError, OSError) as error:
@@ -1004,6 +1005,8 @@ def main():
                     shutdown_phases.append({'phase':name,'elapsedSeconds':round(time.monotonic()-shutdown_start,6)})
                     (logdir/'shutdown-phases.json').write_text(json.dumps(shutdown_phases)+'\n')
                 shutdown_phase('begin')
+                if virtual_peer is not None:
+                    virtual_peer.begin_shutdown()
                 if native_window is not None:
                     try:
                         native_window.close()

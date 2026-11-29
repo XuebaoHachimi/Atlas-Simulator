@@ -82,27 +82,25 @@ def _engine_storage(env):
 def _warm_storage(simulator, profiles):
     """Prepare the Runtime's shared directory and one erased template per size."""
     env = simulator.env
-    with simulator.registry.lock("matrix-library:" + str(env.library)):
-        for directory in (env.library, env.library / "instances", env.library / ".storage",
-                          env.library / ".storage/erased"):
-            directory.mkdir(mode=0o700, exist_ok=True)
-            with private_dir(directory):
-                pass
-        storage, core_hash, capabilities = _engine_storage(env)
-        if not storage.clonefile_supported(env.library):
-            return
-        minative = env.module("minative")
-        sizes = set()
-        for resolved in profiles:
-            profile, assets = resolved["recipe"], resolved["assets"]
-            board = minative._json(path(assets["board"]["path"])) if "board" in assets else None
-            plan = {"profileID": resolved["profileID"], "identity": {
-                "profile": profile, "ap": assets["ap"], "qemu": {"sha256": core_hash},
-                "runtimeCapabilities": capabilities, "board": board}}
-            firmware = storage._firmware(plan, capabilities["nandPersistence"])
-            sizes.update(image[1] for image in firmware.images)
-        for size in sorted(sizes):
-            storage.erased_template(env.library, size)
+    for directory in (env.library / "instances", env.library / ".storage/erased"):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        with private_dir(directory):
+            pass
+    storage, core_hash, capabilities = _engine_storage(env)
+    if not storage.clonefile_supported(env.library):
+        return
+    minative = env.module("minative")
+    sizes = set()
+    for resolved in profiles:
+        profile, assets = resolved["recipe"], resolved["assets"]
+        board = minative._json(path(assets["board"]["path"])) if "board" in assets else None
+        plan = {"profileID": resolved["profileID"], "identity": {
+            "profile": profile, "ap": assets["ap"], "qemu": {"sha256": core_hash},
+            "runtimeCapabilities": capabilities, "board": board}}
+        firmware = storage._firmware(plan, capabilities["nandPersistence"])
+        sizes.update(image[1] for image in firmware.images)
+    for size in sorted(sizes):
+        storage.erased_template(env.library, size)
 
 
 def _disk_space(library, output, *, reserve=0):
@@ -154,6 +152,7 @@ def _check_host(row, source, inspected, base):
     firmware, digest, build, face = TARGETS[row["model"]]
     config, config_digest = _read_metadata(base / row["host_profile"])
     manifest, _ = _read_metadata(base / row["host_manifest"])
+    manager_digest = inspected.get("sha256")
     expected = {"model_id": row["model"], "firmware": firmware, "ap_sha256": digest,
                 "build_id": build, "face_id": face}
     if (any(config.get(key) != value for key, value in expected.items())
@@ -161,9 +160,11 @@ def _check_host(row, source, inspected, base):
             or manifest.get("target") != row["model"] or manifest.get("faceId") != face
             or manifest.get("profile_sha256") != config_digest
             or inspected.get("metadata", {}).get("faceID") != face
-            or manifest["artifacts"]["manager"]["sha256"] != inspected.get("sha256")
+            or not isinstance(manager_digest, str) or re.fullmatch("[0-9a-f]{64}", manager_digest) is None
+            or manifest["artifacts"]["manager"]["sha256"] != manager_digest
             or inspected.get("bytes") != manifest["artifacts"]["manager"]["bytes"]):
         raise AtlasError("host_build_mismatch", f"Manager {source} does not match {row['model']} host build {build}")
+    return manager_digest
 
 
 def preflight(simulator, recipe):
@@ -226,7 +227,9 @@ def preflight(simulator, recipe):
                 if step["action"] == "pkg_install":
                     report = packages.inspect(env, step["file"], profile)
                     if report.get("format") == "watchface_bin_candidate":
-                        _check_host(row, step["file"], report, recipe.parent)
+                        if not step.get("required", True):
+                            raise AtlasError("invalid_recipe", f"{model} manager installation must be required")
+                        step["expected_sha256"] = _check_host(row, step["file"], report, recipe.parent)
                         installs += 1
             if installs != 1:
                 raise AtlasError("invalid_recipe", f"{model} requires exactly one verified Atlas Hub manager BIN")
@@ -267,7 +270,8 @@ def _action(simulator, instance, step, timeout, output):
     if action == "pkg_install":
         source = kwargs.pop("file")
         result = packages.install(env, client, source, timeout=timeout, **kwargs)
-        if result.get("status") != "completed":
+        expected = kwargs.get("expected_sha256")
+        if result.get("status") != "completed" or (expected is not None and result.get("sha256") != expected):
             raise AtlasError("install_unverified", "Package installation is unconfirmed", receipt=result)
         return result
     if action == "pkg_select":
@@ -310,6 +314,10 @@ def _row(simulator, config, device, directory, run_id):
     def option(key, default):
         return device.get(key, config.get(key, default))
 
+    def owned_session():
+        return next((item for item in simulator.registry.read()["sessions"].values()
+                     if item.get("instance_id") == result["instance_id"]), None)
+
     deadline = Deadline(option("timeout", 240))
     created = False
     try:
@@ -328,26 +336,30 @@ def _row(simulator, config, device, directory, run_id):
             control = first_frame = False
         blocked = not (control and first_frame)
         for index, spec in enumerate(device["steps"], 1):
-            required = spec.get("required", True)
+            manager_install = "expected_sha256" in spec
+            required = manager_install or spec.get("required", True)
             if blocked:
                 result["steps"].append({"step": spec["action"], "required": required, "ok": False,
                                         "status": "skipped", "reason": "prerequisite_failed"})
                 continue
             passed = step(spec["action"], lambda: _action(simulator, name, spec,
                           min(deadline.check(), spec.get("timeout", 60)), directory / f"step-{index:02d}.png"), required)
+            if manager_install and passed:
+                result["manager_sha256"] = result["steps"][-1]["receipt"]["sha256"]
             blocked = required and not passed
     except Exception as error:
         result["steps"].append({"step": "orchestration", "required": True, **_error(error)})
     finally:
         if created:
-            if name in simulator.registry.read()["sessions"]:
-                step("stop_commit", lambda: _cleanup(simulator, name, directory, option("cleanup_timeout", 60)))
-                if name in simulator.registry.read()["sessions"]:
-                    step("stop_discard", lambda: simulator.down(name, discard=True, timeout=option("cleanup_timeout", 60)))
-            result["reclaimed"] = step("reclaim_instance", lambda: _reclaim(simulator, name, result["instance_id"]))
+            if (session := owned_session()) is not None:
+                target = session.get("id") or session["session"]
+                step("stop_commit", lambda: _cleanup(simulator, target, directory, option("cleanup_timeout", 60)))
+                if owned_session() is not None:
+                    step("stop_discard", lambda: simulator.down(target, discard=True, timeout=option("cleanup_timeout", 60)))
+            result["reclaimed"] = step("reclaim_instance", lambda: _reclaim(simulator, result["instance_id"]))
         disk_after = step("disk_space", lambda: _disk_space(simulator.env.library, directory))
         result["diskVerified"] = "freeBeforeBytes" in result and disk_after
-        result["ok"] = all(item["ok"] for item in result["steps"] if item["required"])
+        result["ok"] = "manager_sha256" in result and all(item["ok"] for item in result["steps"] if item["required"])
         write_json(directory / "device.json", result)
     return result
 
@@ -377,8 +389,8 @@ def _cleanup(simulator, name, directory, timeout):
     return result
 
 
-def _reclaim(simulator, name, instance_id):
-    result = simulator.delete_instance(name)
+def _reclaim(simulator, instance_id):
+    result = simulator.delete_instance(instance_id)
     if (result.get("status") != "deleted" or result.get("instance_id") != instance_id
             or (simulator.env.library / "instances" / instance_id).exists()):
         raise AtlasError("cleanup_unverified", "Matrix instance working files were not reclaimed", receipt=result)
@@ -421,7 +433,7 @@ def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         raise AtlasError("matrix_output_exists", "Matrix output must be an empty directory")
-    with simulator.registry.lock("matrix-run:" + str(simulator.env.library)):
+    with simulator.registry.library_lock("matrix-run"):
         try:
             config = preflight(simulator, recipe)
             free = _disk_space(simulator.env.library, output, reserve=ROW_RESERVE)

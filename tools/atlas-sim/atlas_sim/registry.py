@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import os
+from pathlib import Path
 import re
 import stat
 import uuid
@@ -28,31 +29,47 @@ class Registry:
     @contextmanager
     def lock(self, name="registry"):
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        filename = ".lock-" + hashlib.sha256(name.encode()).hexdigest()
-        with private_dir(self.home) as root:
-            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-            # Exclusive first creation avoids Darwin's concurrent O_CREAT
-            # openat race when a new registry starts several workers at once.
-            for attempt in range(5):
-                try:
-                    fd = os.open(filename, flags, dir_fd=root)
-                    break
-                except FileNotFoundError:
-                    try:
-                        fd = os.open(filename, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root)
-                        break
-                    except (FileExistsError, FileNotFoundError):
-                        if attempt == 4:
-                            raise
+        with private_dir(self.home) as root, self._lock_file(root, name):
+            yield
+
+    @contextmanager
+    def library_lock(self, name):
+        library = Path(self.library)
+        library.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with private_dir(library) as library_fd:
             try:
-                info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-                        or stat.S_IMODE(info.st_mode) != 0o600):
-                    raise AtlasError("unsafe_registry", "Registry lock is not a private regular file")
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                os.mkdir(".storage", mode=0o700, dir_fd=library_fd)
+            except FileExistsError:
+                pass
+            with private_dir(library / ".storage") as root, self._lock_file(root, name):
                 yield
-            finally:
-                os.close(fd)
+
+    @staticmethod
+    @contextmanager
+    def _lock_file(root, name):
+        filename = ".lock-" + hashlib.sha256(name.encode()).hexdigest()
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+        # Exclusive first creation avoids Darwin's concurrent O_CREAT openat race.
+        for attempt in range(5):
+            try:
+                fd = os.open(filename, flags, dir_fd=root)
+                break
+            except FileNotFoundError:
+                try:
+                    fd = os.open(filename, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root)
+                    break
+                except (FileExistsError, FileNotFoundError):
+                    if attempt == 4:
+                        raise
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise AtlasError("unsafe_registry", "Registry lock is not a private regular file")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
     def _read(self):
         try:

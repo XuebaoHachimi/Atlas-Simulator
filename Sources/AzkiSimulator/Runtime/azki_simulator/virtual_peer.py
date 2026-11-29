@@ -302,7 +302,8 @@ def execute(adapter, command, arguments):
             check_current()
             result = _response(bytes(received[:-1]), request)
             if (command == "guest-operation" and result.get("state") == "completed"
-                    and result.get("kind") == "install" and result.get("packageKind") == "quickapp"):
+                    and result.get("kind") == "install" and result.get("packageKind") == "quickapp"
+                    and result.get("phase") != "readback-persistence-failed"):
                 from .virtual_packages import verify_quickapp_readback
                 try:
                     binding = adapter.plan["identity"]["instanceStorage"]

@@ -14,6 +14,10 @@ OPCODE_WRITE_ENCRYPTED = 2
 MAX_MESSAGE_BYTES = 65535
 
 
+class SubmissionQueueFull(ValueError):
+    """The authenticated session can accept a submission after an ACK."""
+
+
 @dataclass(frozen=True)
 class SessionStatus:
     session_id: str
@@ -45,6 +49,7 @@ class SessionAPI(Protocol):
 
         Protobuf requires opcode2; MASS requires opcode1 but remains behind the
         same authentication guard. Queue at most eight bounded submissions.
+        Raise SubmissionQueueFull when the bounded queue has no free slot.
         Transport ACK events do not imply business acceptance.
         """
         ...

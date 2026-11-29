@@ -60,6 +60,8 @@ class GuestOperations:
     def operation_status(self, operation_id):
         if not self.operation or operation_id != self.operation['operationID']:
             raise ValueError('unknown operation for this instance')
+        if self.operation['phase'] == 'readback-persistence-failed':
+            self._persist_quickapp_readback()
         return {**self.status()['operation'], 'receipt': copy.deepcopy(self.receipt)}
 
     def last_receipt(self, operation_id):
@@ -84,6 +86,8 @@ class GuestOperations:
     def _begin(self, expected_session_id, expected_generation):
         if self.operation and self.operation['state'] == 'running':
             raise ValueError('another operation owns the instance business queue')
+        if self.operation and self.operation['phase'] == 'readback-persistence-failed':
+            raise ValueError('retry the confirmed quickapp readback before starting another operation')
         identity = self._current()
         if type(expected_generation) is not int or identity[:2] != (expected_session_id, expected_generation):
             raise ValueError('stale peer session or generation')
@@ -295,6 +299,21 @@ class GuestOperations:
         self.operation['phase'] = 'after-uninstall-inventory'
         self._inventory()
 
+    def _persist_quickapp_readback(self):
+        try:
+            if self.save_readback is None:
+                raise ValueError('Quickapp inventory receipt storage unavailable')
+            self.receipt['readbackReceipt'] = self.save_readback(self.instance_id, self.receipt)
+        except (OSError, ValueError) as error:
+            self.receipt['readbackPersistence'] = {
+                'state': 'failed', 'errno': getattr(error, 'errno', None),
+                'error': 'Unable to persist the confirmed guest inventory readback',
+            }
+            self.operation['phase'] = 'readback-persistence-failed'
+        else:
+            self.receipt.pop('readbackPersistence', None)
+            self.operation['phase'] = 'completed'
+
     def tick(self):
         if not self.operation or self.operation['state'] != 'running':
             # Idle unsolicited events cannot accumulate in the bounded peer queue.
@@ -314,13 +333,11 @@ class GuestOperations:
                 if self.client.state in ('completed', 'failed'):
                     self.receipt = self.client.snapshot()
                     self.receipt['packageKind'] = self.operation['packageKind']
-                    if (self.client.state == 'completed' and self.receipt['packageKind'] == 'quickapp'
-                            and self.identity[2] == 'guest'):
-                        if self.save_readback is None:
-                            raise ValueError('Quickapp inventory receipt storage unavailable')
-                        self.receipt['readbackReceipt'] = self.save_readback(self.instance_id, self.receipt)
                     self.operation.update(state=self.client.state, phase=self.client.state, finished=self.clock())
                     self.operation.update(packageID=self.receipt['packageID'],packageSHA256=self.receipt['packageSHA256'])
+                    if (self.client.state == 'completed' and self.receipt['packageKind'] == 'quickapp'
+                            and self.identity[2] == 'guest'):
+                        self._persist_quickapp_readback()
                     if self.client.state == 'failed':
                         self.tainted = self.identity
                         self.operation['error'] = self.receipt.get('error', 'guest installation failed')

@@ -260,25 +260,34 @@ def save_quickapp_readback(run_directory, instance_id, receipt):
              **receipt['inventoryReadback']}
     filename = f'quickapp-install-{operation_id}.json'
     raw = json.dumps(proof, sort_keys=True, separators=(',', ':')).encode() + b'\n'
+    proof = {'file': filename, 'sha256': hashlib.sha256(raw).hexdigest(), **proof}
     folder = _directory(run_directory)
     try:
-        _write(folder, filename, raw)
+        try:
+            _write(folder, filename, raw)
+        except FileExistsError:
+            # A failed directory sync can leave a complete receipt on disk.
+            _verify_saved_readback(folder, proof)
         os.fsync(folder)
     finally:
         os.close(folder)
-    return {'file': filename, 'sha256': hashlib.sha256(raw).hexdigest(), **proof}
+    return proof
 
 
 def verify_saved_quickapp_readback(run_directory, proof):
     folder = _directory(run_directory)
     try:
-        fd = os.open(proof['file'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-        try:
-            raw = _read_fd(fd, MAX_METADATA, private=True)
-        finally:
-            os.close(fd)
+        _verify_saved_readback(folder, proof)
     finally:
         os.close(folder)
+
+
+def _verify_saved_readback(folder, proof):
+    fd = os.open(proof['file'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    try:
+        raw = _read_fd(fd, MAX_METADATA, private=True)
+    finally:
+        os.close(fd)
     if hashlib.sha256(raw).hexdigest() != proof['sha256']:
         raise ValueError('Saved quickapp readback changed before handoff')
 

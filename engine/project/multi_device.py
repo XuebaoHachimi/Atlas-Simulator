@@ -11,9 +11,9 @@ import subprocess
 import sys
 
 from device_catalog import ROOT, digest, load_catalog, prepare_storage, select, zip_member_records
+from backend.src.virtual_peer.state import N67_175_AP, N67_175_PROFILE
 
 BACKEND = ROOT/'backend'
-N67_175_AP = '4f43b325addd6d9e6e7c7e2a4d00ffe3f23d5fb1560d8fe503544002ac1f516b'
 
 
 def extract_p65_audio(package, records, directory):
@@ -173,11 +173,11 @@ def board_profile(profile, resource_bytes, storage_kind='romfs'):
             evidence=dict(nand_data=data[0],config=config[0],nv='BES header USER_SEC_SIZE + FACT_SEC_SIZE',
                           touch='N67 .187 table at file 0x6777d4: IRQ76/reset77; power52 at 0x0c0caf84; runtime I2C5=0x40063000',
                           panel='N67 .187 power sequence 0x0c0caef0 and accepted ID in 0x0c0df760; TE47 requires runtime verification'))
-        if ap['sha256'] == N67_175_AP:
+        if profile['id'] == N67_175_PROFILE:
             # .175 flash_config MTD entry at 0x567c28 and factory-address
             # literals in the NV record routines establish both disjoint extents.
             literals = (0x49bdb4, 0x49bea0, 0x49bf78)
-            if (hashlib.sha256(ap_data).hexdigest() != N67_175_AP
+            if (ap['sha256'] != N67_175_AP or hashlib.sha256(ap_data).hexdigest() != N67_175_AP
                     or (config[0]['file_offset'], config[0]['start'], config[0]['count']) != (0x567c28, 992, 32)
                     or (int(ap['build']['USER_SEC_SIZE'], 0), int(ap['build']['FACT_SEC_SIZE'], 0)) != (0x2000, 0x2000)
                     or any(struct.unpack_from('<I', ap_data, at)[0] != 0x287fe000 for at in literals)):
@@ -333,7 +333,8 @@ def main():
         if args.instance_nor_image or args.instance_nor_sha256 or args.instance_nor_initialize:
             from backend.src.instance_data import validate_instance_nor
             instance_nor = validate_instance_nor(args.instance_nor_image, args.instance_nor_sha256,
-                                                 args.instance_nor_initialize, board, instance_storage)
+                                                 args.instance_nor_initialize, board, instance_storage,
+                                                 ap_sha256=profile['ap']['sha256'], ap_bytes=profile['ap']['size'])
             board['instance_nor'] = instance_nor
         if storage_kind == 'yaffs' and args.skip_oobe:
             from legacy_ui_seed import prepare_ui_seed

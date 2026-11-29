@@ -199,12 +199,15 @@ def _select(client, identifier, deadline, bound):
                     "Guest did not confirm the target watchface as current")
 
 
-def install(env, client, source, *, select=False, identifier=None, timeout=90):
+def install(env, client, source, *, select=False, identifier=None, timeout=90, expected_sha256=None):
     deadline = Deadline(timeout)
     bound = _ready(client, deadline)
     staged, digest = _stage(client, source)
     retained = False
     try:
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise AtlasError("package_digest_mismatch", "Staged package differs from the preflight SHA-256",
+                             expectedSha256=expected_sha256, actualSha256=digest)
         if select:
             report = inspect(env, staged, client.descriptor.get("profileID"))
             metadata = report.get("metadata") or {}
@@ -226,6 +229,10 @@ def install(env, client, source, *, select=False, identifier=None, timeout=90):
         _require(result, receipt.get("guestInstallerAccepted") is True,
                  "Guest installer acceptance is unverified")
         if receipt.get("packageKind") == "quickapp" or path(source).suffix.lower() == ".rpk":
+            if result["operation"].get("phase") == "readback-persistence-failed":
+                raise AtlasError("guest_readback_persistence_failed",
+                                 "Guest installed the RPK, but the readback could not be saved; retry the original operation",
+                                 **{**result, "status": "readback_persistence_failed", "sha256": digest})
             readback = receipt.get("readbackReceipt")
             _require(result, isinstance(readback, dict) and receipt.get("guestInstalled") is True
                      and readback.get("operationID") == result["operationID"]

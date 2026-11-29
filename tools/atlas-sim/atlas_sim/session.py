@@ -492,8 +492,8 @@ class Simulator:
         exact = uuid_key(target)
         if exact in unverified or (unverified and not candidates):
             raise AtlasError("instance_scope_unverified", "Cannot verify which firmware library owns this unfinished deletion")
-        if exact in candidates:
-            return candidates[exact]
+        if is_uuid(exact):
+            return candidates.get(exact)
         if len(candidates) > 1:
             raise AtlasError("ambiguous_identity", f"Multiple instances match {target!r}. Select the instance UUID",
                              candidates=list(candidates.values()))
@@ -509,13 +509,15 @@ class Simulator:
             instance = self._deletion_candidate(target, data, records, tombstones)
             mapped = {row["uuid"]: row for row in self.instances.view(data, records)}
             active_gui = scan_gui_sessions(self.env.library, records, data, mapped)
-            try:
-                selected = self._select_session(target, data, mapped, active_gui)
-            except AtlasError as error:
-                if error.code != "session_not_found":
-                    raise
-            else:
-                _reject_borrowed(selected)
+            exact = uuid_key(target)
+            if not is_uuid(exact):
+                try:
+                    selected = self._select_session(target, data, mapped, active_gui)
+                except AtlasError as error:
+                    if error.code != "session_not_found":
+                        raise
+                else:
+                    _reject_borrowed(selected)
             if instance is None or (keep_app and instance.get("pending")):
                 if any(matches_target(target, row["uuid"], row["alias"], row.get("display_name"))
                        and "library_root" not in row and "app_scope" not in row
