@@ -683,10 +683,10 @@ static bool gpu_sw_draw(BesGpuWork *w, const uint8_t *data, unsigned bytes,
                                 (index1 ? xx / 8 : index4 ? xx / 2 : xx * source_bpp);
                             unsigned texel = sample_pixel[0];
                             if (index1) {
-                                /* VG_LITE_INDEX_1 QR canvas writers shift by
-                                 * 7 - (x & 7): n67 3.1.175 AP 0x1c9b58,
-                                 * n66 3.1.32 AP 0x17f03e. Bit 7 is leftmost. */
-                                texel = (texel >> (7 - (xx & 7))) & 1;
+                                /* n67 3.1.175 / n66 3.1.32 QR frame decoding
+                                 * confirms INDEX_1 samples bit 0 at the left,
+                                 * like INDEX_4 samples the low nibble first. */
+                                texel = (texel >> (xx & 7)) & 1;
                             } else if (index4) {
                                 texel = xx & 1 ? texel >> 4 : texel & 15;
                             }

@@ -158,8 +158,8 @@ static void check_device_stride(unsigned width, unsigned stride)
 
     memset(source, 0, sizeof(source));
     memset(source + width / 8, 0xff, stride - width / 8);
-    source[0] = source[width / 8 - 1] = 0x80;
-    source[stride] = source[stride + width / 8 - 1] = 0x01;
+    source[0] = source[width / 8 - 1] = 0x01;
+    source[stride] = source[stride + width / 8 - 1] = 0x80;
     check_rows(BLIT_MODE, POINT, width, stride, row0, row1);
     check_rows(PATH_MODE, POINT, width, stride, row0, row1);
 }
@@ -171,7 +171,7 @@ static void check_filters(uint32_t mode)
     const uint32_t formats[] = {POINT, LINEAR, BILINEAR};
     const uint32_t expected[] = {CLUT_1, 0xff506070, 0xff405060};
     memset(source, 0, sizeof(source));
-    source[1] = 0x80;
+    source[1] = 0x01;
     for (unsigned i = 0; i < G_N_ELEMENTS(formats); i++) {
         const char *error = NULL;
         BesGpuWork *work = draw(mode, formats[i], 16, 2, 1, 1, 7.5f, 0.25f, &error);
@@ -190,16 +190,15 @@ int main(void)
     for (unsigned m = 0; m < G_N_ELEMENTS(modes); m++) {
         for (unsigned f = 0; f < G_N_ELEMENTS(formats); f++) {
             for (unsigned stride = 2; stride <= 3; stride++) {
-                /* Both AP QR writers use shift 7 - (x & 7): n67
-                 * 3.1.175 at 0x1c9b50-0x1c9b6e, n66 3.1.32 at
-                 * 0x17f034-0x17f064. 0x92 therefore starts with 10010010.
-                 * Unused low bits and any extra stride byte are all ones. */
+                /* n67/n66 QR frame decoding confirms low bits come first,
+                 * like INDEX_4. 0x01 selects pixel 0 and 0x80 selects pixel 7.
+                 * Unused high bits and any extra stride byte are all ones. */
                 memset(source, 0xff, sizeof(source));
-                source[0] = 0x92;
-                source[1] = 0x7f;
-                source[stride] = 0x61;
-                source[stride + 1] = 0xbf;
-                check_rows(modes[m], formats[f], 10, stride, "1001001001", "0110000110");
+                source[0] = 0x01;
+                source[1] = 0xfe;
+                source[stride] = 0x80;
+                source[stride + 1] = 0xfd;
+                check_rows(modes[m], formats[f], 10, stride, "1000000001", "0000000110");
             }
             const char *error = NULL;
             BesGpuWork *work = draw(modes[m], formats[f], 10, 1, 10, 2, 0, 0, &error);
