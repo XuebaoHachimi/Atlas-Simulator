@@ -75,8 +75,16 @@ def long_press(client, x, y, *, ms=600, pct=False, timeout=None):
             "press": press, "release": release}
 
 
-def tap(client, x, y, *, pct=False, timeout=None):
-    return long_press(client, x, y, pct=pct, ms=55, timeout=timeout)
+def tap(client, x, y, *, pct=False, timeout=None, expected_generation=None):
+    if expected_generation is None:
+        return long_press(client, x, y, pct=pct, ms=55, timeout=timeout)
+    xy = point(client, x, y, pct)
+    deadline = Deadline(timeout) if timeout is not None else None
+    if _generation(client, deadline.check() if deadline else None) != expected_generation:
+        raise AtlasError("stale_generation", "Pairing confirmation belongs to a different core start")
+    # Runtime checks the batch generation again before sending either contact.
+    return _batch(client, expected_generation, [event(xy, 0, True), event(xy, 55, False)],
+                  deadline.check() if deadline else None)
 
 
 def swipe(client, x1, y1, x2, y2, *, ms=350, pct=False, hold_ms=0, timeout=None):

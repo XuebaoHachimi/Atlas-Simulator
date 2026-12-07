@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import zlib
 
 from support import environment, fixture, make_session, private_file, simulator_at
-from atlas_sim import AtlasError, write_json
+from atlas_sim import AtlasError, Deadline, write_json
 from atlas_sim import debug, logs, mcp_server, vision
 from atlas_sim.client import Client
 
@@ -270,6 +270,24 @@ class EvidenceTests(unittest.TestCase):
                     vision.wait_frame(environment(self.base), self.client, baseline={**base, **other})
                 self.assertEqual(err.exception.code, "stale_baseline")
                 read_frame.assert_not_called()
+
+    def test_boot_frame_rereads_after_transient_bridge_closure(self):
+        env = environment(self.base)
+        with patch.object(self.client, "request", side_effect=[AtlasError("bridge_closed", "one lost reply"), self.state]), \
+             patch.object(vision, "stable_frame", side_effect=[(2,), (4,)]) as frame, patch("atlas_sim.time.sleep"):
+            sequence = vision.wait_stable_frame(env, self.client, self.state["generation"], Deadline(2))
+        self.assertEqual(sequence, 4)
+        self.assertEqual(frame.call_count, 2)
+
+    def test_boot_frame_stops_when_host_stops_or_advances_generation(self):
+        env = environment(self.base)
+        for changes in ({"hostProcessRunning": False}, {"generation": self.state["generation"] + 1}):
+            with self.subTest(changes=changes), patch.object(self.client, "request", return_value={**self.state, **changes}), \
+                 patch.object(vision, "stable_frame", return_value=(2,)) as frame:
+                with self.assertRaises(AtlasError) as caught:
+                    vision.wait_stable_frame(env, self.client, self.state["generation"], Deadline(2))
+            self.assertEqual(caught.exception.code, "start_unconfirmed")
+            frame.assert_called_once()
 
     def test_record_gif_and_black_mask(self):
         env = environment(self.base)

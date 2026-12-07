@@ -69,6 +69,8 @@ class PackageTests(unittest.TestCase):
         return [self.host, self.ready, self.host]
 
     def _operation(self, kind, **fields):
+        if kind == "install":
+            fields.setdefault("sourcePackageSHA256", hashlib.sha256(self.source.read_bytes()).hexdigest())
         return {"kind": kind, "operationID": self.operation, "state": "completed", "receipt": {
             "backendKind": "guest", "operationID": self.operation, "state": "completed", **fields}}
 
@@ -221,19 +223,126 @@ class PackageTests(unittest.TestCase):
 
     def test_install_recovers_lost_acceptance_and_transient_receipt_by_operation_id(self):
         digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
-        peer = {**self.ready, "operation": {"kind": "install", "operationID": self.operation, "packageSHA256": digest}}
-        terminal = self._operation("install", guestInstallerAccepted=True, sourcePackageSHA256=digest)
-        replies = [*self._connected(), AtlasError("guest_outcome_unknown", "lost acknowledgement"), self.host, self.ready,
-                   self.host, peer,
-                   AtlasError("bridge_closed", "lost poll reply"), terminal]
-        with patch.object(self.client, "request", side_effect=replies) as request:
+        device_digest = "a" * 64
+        terminal = self._operation("install", guestInstallerAccepted=True, packageSHA256=device_digest)
+        request_id = None
+        polls = 0
+
+        def reply(command, arguments=None, **_kwargs):
+            nonlocal request_id, polls
+            if command == "status":
+                return self.host
+            if command == "guest-status":
+                if request_id is None:
+                    return self.ready
+                return {**self.ready, "operation": {"kind": "install", "operationID": self.operation,
+                                                    "packageSHA256": device_digest, "requestID": request_id}}
+            if command == "guest-install":
+                request_id = Path(arguments["fileName"]).stem
+                raise AtlasError("guest_outcome_unknown", "lost acknowledgement")
+            self.assertEqual(arguments["operationID"], self.operation)
+            polls += 1
+            if polls == 1:
+                raise AtlasError("bridge_closed", "lost poll reply")
+            return {**terminal, "receipt": {**terminal["receipt"], "requestID": request_id}}
+
+        with patch.object(self.client, "request", side_effect=reply) as request:
             result = packages.install(self.env, self.client, self.source)
         self.assertEqual(result["recovery"], {"source": "guest-operation", "submission_acknowledged": False})
         self.assertEqual(result["operationID"], self.operation)
+        self.assertEqual(result["sha256"], digest)
+        self.assertEqual(result["packageSHA256"], device_digest)
         actions = [call.args[0] for call in request.call_args_list]
         self.assertEqual(actions.count("guest-install"), 1)
         self.assertEqual(actions.count("guest-operation"), 2)
         self.assertEqual(list((self.session / "incoming").iterdir()), [])
+
+    def test_concurrent_legacy_installs_of_same_bytes_do_not_adopt_the_other_operation(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        terminal = self._operation("install", guestInstallerAccepted=True, sourcePackageID=self.target_id,
+                                   packageID=self.device_id, packageSHA256=digest)
+        reported = {**self.ready, "operation": {"kind": "install", "operationID": self.operation, "packageSHA256": digest}}
+        barrier = threading.Barrier(2)
+        calls = {True: [], False: []}
+        staged_names = {}
+
+        def install(lose_reply):
+            client = Client(self.session)
+
+            def reply(command, arguments=None, **_kwargs):
+                calls[lose_reply].append(command)
+                if command == "status":
+                    return self.host
+                if command == "guest-status":
+                    return reported if "guest-install" in calls[lose_reply] else self.ready
+                if command == "guest-install":
+                    staged_names[lose_reply] = arguments["fileName"]
+                    barrier.wait(3)
+                    if lose_reply:
+                        raise AtlasError("bridge_closed", "lost reply", requestMayHaveBeenSent=True)
+                    return {"operationID": self.operation}
+                self.assertEqual(command, "guest-operation")
+                return terminal
+
+            with patch.object(client, "request", side_effect=reply):
+                return packages.install(self.env, client, self.source, select=lose_reply)
+
+        with patch.object(packages, "inspect", return_value={"metadata": {"faceID": self.target_id}}), ThreadPoolExecutor(2) as pool:
+            winner, loser = pool.submit(install, False), pool.submit(install, True)
+            self.assertEqual(winner.result(5)["operationID"], self.operation)
+            with self.assertRaises(AtlasError) as caught:
+                loser.result(5)
+        self.assertNotEqual(staged_names[False], staged_names[True])
+        self.assertEqual(caught.exception.code, "guest_outcome_unknown")
+        self.assertIsNone(caught.exception.details["operationID"])
+        self.assertEqual(caught.exception.details["requestID"], Path(staged_names[True]).stem)
+        self.assertTrue(Path(caught.exception.details["incoming"]).is_file())
+        self.assertNotIn("guest-select", calls[True])
+
+    def test_install_rejects_wrong_source_digest_after_poll_retries_without_select(self):
+        terminal = self._operation("install", guestInstallerAccepted=True, packageID=self.device_id,
+                                   sourcePackageID=self.target_id, sourcePackageSHA256="0" * 64)
+        for select in (False, True):
+            replies = [*self._connected(), {"operationID": self.operation}, AtlasError("bridge_closed", "poll reply lost"), terminal]
+            with self.subTest(select=select), patch.object(self.client, "request", side_effect=replies) as request, \
+                 patch.object(packages, "inspect", return_value={"metadata": {"faceID": self.target_id}}):
+                with self.assertRaises(AtlasError) as caught:
+                    packages.install(self.env, self.client, self.source, select=select)
+            self.assertEqual(caught.exception.code, "guest_outcome_unknown")
+            self.assertEqual(caught.exception.details["operationID"], self.operation)
+            self.assertIn("sourcePackageSHA256", str(caught.exception))
+            self.assertNotIn("guest-select", [call.args[0] for call in request.call_args_list])
+
+    def test_lost_acceptance_uses_operation_id_when_only_receipt_echoes_request(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        operation = {"kind": "install", "operationID": self.operation, "packageSHA256": "a" * 64}
+        for source_digest in (digest, "b" * 64):
+            request_id = None
+
+            def reply(command, arguments=None, **_kwargs):
+                nonlocal request_id
+                if command == "status":
+                    return self.host
+                if command == "guest-status":
+                    return self.ready if request_id is None else {**self.ready, "operation": operation}
+                if command == "guest-install":
+                    request_id = Path(arguments["fileName"]).stem
+                    return {}
+                self.assertEqual(arguments["operationID"], self.operation)
+                return self._operation("install", guestInstallerAccepted=True, requestID=request_id,
+                                       sourcePackageSHA256=source_digest, packageSHA256=operation["packageSHA256"])
+
+            with self.subTest(source_digest=source_digest), patch.object(self.client, "request", side_effect=reply) as request:
+                if source_digest == digest:
+                    result = packages.install(self.env, self.client, self.source)
+                    self.assertEqual(result["operationID"], self.operation)
+                    self.assertEqual(result["packageSHA256"], operation["packageSHA256"])
+                else:
+                    with self.assertRaises(AtlasError) as caught:
+                        packages.install(self.env, self.client, self.source)
+                    self.assertEqual(caught.exception.code, "guest_outcome_unknown")
+                    self.assertIn("sourcePackageSHA256", caught.exception.details["recovery_error"])
+            self.assertEqual([call.args[0] for call in request.call_args_list].count("guest-operation"), 1)
 
     def test_inventory_after_lost_install_records_matching_version_without_claiming_success(self):
         self.source = self.source.with_suffix(".rpk")
@@ -251,6 +360,26 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(caught.exception.details["inventory_evidence"]["matchingEntries"], [entry])
         self.assertTrue(Path(caught.exception.details["incoming"]).exists())
         self.assertEqual([call.args[0] for call in request.call_args_list].count("guest-install"), 1)
+
+    def test_inventory_failures_keep_original_install_outcome_and_operation_id(self):
+        failed = {"kind": "inventory", "operationID": self.operation, "state": "failed", "receipt": {
+            "backendKind": "guest", "operationID": self.operation, "state": "failed", "error": "inventory rejected"}}
+        for reply, code in ((failed, "guest_operation_failed"), (AtlasError("bridge_closed", "inventory poll lost"), "guest_outcome_unknown")):
+            replies = [*self._connected(), AtlasError("guest_outcome_unknown", "original install reply lost"),
+                       *([self.host, self.ready] * 3), {"operationID": self.operation}, reply]
+            with self.subTest(code=code), patch.object(self.client, "request", side_effect=replies), \
+                 patch.object(packages, "inspect", return_value={"metadata": {"faceID": self.target_id}}):
+                with self.assertRaisesRegex(AtlasError, "original install reply lost") as caught:
+                    packages.install(self.env, self.client, self.source)
+            error = caught.exception
+            self.assertEqual(error.code, "guest_outcome_unknown")
+            self.assertIsNone(error.details["operationID"])
+            staged = Path(error.details["incoming"])
+            self.assertEqual(error.details["sha256"], hashlib.sha256(staged.read_bytes()).hexdigest())
+            evidence = error.details["inventory_evidence"]
+            self.assertEqual(evidence["operationID"], self.operation)
+            self.assertEqual(evidence["error"]["code"], code)
+            self.assertEqual(evidence["receipt"], failed["receipt"] if code == "guest_operation_failed" else None)
 
     def test_recovery_does_not_use_preexisting_operation_for_the_same_bytes(self):
         digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
@@ -277,6 +406,57 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         install = next(call for call in request.call_args_list if call.args[0] == "guest-install")
         self.assertEqual(install.args[1]["expected_generation"], 4)
+
+    def test_connect_retries_only_when_first_request_is_definitely_unsent(self):
+        idle = {**self.ready, "authenticated": False, "transportReady": False, "authPhase": "idle", "connectAvailable": True}
+        for sent in (False, True):
+            failed = AtlasError("bridge_io", "temporary transport fault", requestMayHaveBeenSent=sent)
+            if sent:
+                replies = [self.host, idle, self.host, failed, idle, self.ready, self.host, self.ready]
+            else:
+                replies = [self.host, idle, self.host, failed, self.host, idle, self.host, self.ready, self.host, self.ready]
+            with self.subTest(sent=sent), patch.object(self.client, "request", side_effect=replies) as request, \
+                 patch("atlas_sim.time.sleep"):
+                state = packages.connect(self.client)
+            self.assertIs(state["authenticated"], True)
+            self.assertEqual([call.args[0] for call in request.call_args_list].count("guest-connect"), 1 if sent else 2)
+
+    def test_pairing_confirmation_keeps_verified_host_generation_through_cli_and_runtime(self):
+        hardware = self.env.module("hardware_inputs")
+        pending = {**self.ready, "authenticated": False, "transportReady": False,
+                   "authPhase": "awaiting_guest_confirmation", "guestConfirmationPending": True}
+        sim = MagicMock(env=self.env)
+        sim.resolve_session.return_value = {"borrowed": True}
+        sim.client_for.return_value = self.client
+        args = cli.parser().parse_args(["pkg", "connect", "--confirm", "20", "30"])
+        for already_restarted in (True, False):
+            executor = hardware.TouchBatchExecutor()
+            executor.new_generation(self.host["generation"] + 1)
+            send = MagicMock()
+            calls = []
+
+            def reply(command, arguments=None, **_kwargs):
+                calls.append(command)
+                if command == "guest-status":
+                    return pending
+                if command == "status":
+                    if calls.count("status") == 3 and already_restarted:
+                        return {**self.host, "generation": executor.generation}
+                    return self.host
+                self.assertEqual(command, "input")
+                self.assertEqual(arguments["batch"]["generation"], self.host["generation"])
+                try:
+                    return executor.execute(arguments["batch"], geometry=self.client.geometry, send=send)
+                except hardware.HardwareInputError as error:
+                    raise AtlasError(error.code, str(error)) from error
+
+            with self.subTest(already_restarted=already_restarted), patch.object(self.client, "request", side_effect=reply), \
+                 patch("atlas_sim.time.sleep"):
+                with self.assertRaises(AtlasError) as caught:
+                    cli.run(sim, args)
+            self.assertEqual(caught.exception.code, "stale_generation")
+            self.assertEqual(calls.count("input"), 0 if already_restarted else 1)
+            send.assert_not_called()
 
     def test_install_acceptance_is_boolean_verified_not_just_completed(self):
         responses = [*self._connected(), {"operationID": self.operation}, self._operation("install", guestInstallerAccepted=1)]
@@ -542,6 +722,22 @@ class MatrixMcpTests(unittest.TestCase):
             modules = {"firmware_catalog": catalog, "instance_storage": storage,
                        "bundled_runtime": bundled, "minative": MagicMock()}
 
+            rejected_profile = None
+
+            def firmware(action, *, profiles):
+                self.assertEqual(action, "capabilities")
+                self.assertEqual(profiles, tuple(ap_images))
+                reports = {}
+                for profile in profiles:
+                    digest = hashlib.sha256(ap_images[profile].read_bytes()).hexdigest()
+                    expected = profile_caps["profiles"][profile]["apSHA256"]
+                    available = {"available": True, "source": "manifest"}
+                    if profile == rejected_profile:
+                        available = {"available": False, "code": "qemu_sha256_mismatch", "reason": "loaded core differs from manifest"}
+                    reports[profile] = {"profileID": profile, "apSHA256": {"actualSHA256": digest, "matches": digest == expected},
+                                        "virtualPeer": available, "norPersistence": available}
+                return {"runtime": {"ready": True}, "firmware_capabilities": reports}
+
             def worker(_sim, config, row, output, run_id, *, directory_fd):
                 self.assertTrue((sim.env.library / "instances").is_dir())
                 self.assertEqual({p.name for p in (sim.env.library / ".storage/erased").iterdir()}, {"8", "96"})
@@ -549,15 +745,33 @@ class MatrixMcpTests(unittest.TestCase):
                 return {"model": row["model"], "ok": True, "reclaimed": True, "diskVerified": True,
                         "steps": [{"step": "mock", "ok": True}]}
 
-            with patch.object(sim, "firmware", return_value={"runtime": {"ready": True}}), \
+            with patch.object(sim, "firmware", side_effect=firmware), \
                  patch.object(Environment, "doctor", return_value={"checks": {"engine": True, "library": False}}), \
                  patch.object(Environment, "module", side_effect=modules.__getitem__), \
                  patch.dict(matrix.TARGETS, targets), patch.object(packages, "inspect", side_effect=inspect), \
                  patch("atlas_sim.matrix.shutil.disk_usage", return_value=MagicMock(free=8 << 30)), \
                  patch("atlas_sim.matrix._row", side_effect=worker) as workers:
-                self.assertEqual(matrix.run(sim, recipe, root / "preflight", preflight_only=True)["status"], "preflight_passed")
+                preflight = matrix.run(sim, recipe, root / "preflight", preflight_only=True)
+                self.assertEqual(preflight["status"], "preflight_passed")
+                self.assertEqual(preflight["engine"], str(sim.env.engine))
+                self.assertEqual(preflight["engine_source"], sim.env.engine_source)
+                self.assertIn("`virtualPeer` 可用", (root / "preflight/report.md").read_text())
                 workers.assert_not_called()
                 storage.erased_template.assert_not_called()
+                rejected_profile = rows[1]["profile"]
+                rejected = matrix.run(sim, recipe, root / "rejected-core")
+                self.assertEqual(rejected["preflight"]["failures"][0]["code"], "qemu_sha256_mismatch")
+                self.assertEqual(rejected["engine"], preflight["engine"])
+                self.assertEqual(rejected["engine_source"], preflight["engine_source"])
+                diagnostic = rejected["firmware_capabilities"][rejected_profile]
+                self.assertEqual(diagnostic["apSHA256"]["actualSHA256"], rows[1]["ap_sha256"])
+                for name in ("virtualPeer", "norPersistence"):
+                    self.assertEqual(diagnostic[name]["code"], "qemu_sha256_mismatch")
+                    self.assertIn(f"`{name}` qemu_sha256_mismatch", (root / "rejected-core/report.md").read_text())
+                self.assertEqual(json.loads((root / "rejected-core/summary.json").read_text()), rejected)
+                workers.assert_not_called()
+                storage.erased_template.assert_not_called()
+                rejected_profile = None
                 rows[0]["steps"][0]["required"] = False
                 write_json(recipe, {"version": 2, "devices": rows})
                 optional = matrix.run(sim, recipe, root / "rejected-optional")
@@ -572,6 +786,7 @@ class MatrixMcpTests(unittest.TestCase):
                 ap_images[rows[1]["profile"]].write_bytes(b"n67")
                 result = matrix.run(sim, recipe, root / "out", jobs=1)
             self.assertTrue(result["ok"], result)
+            self.assertEqual(result["firmware_capabilities"], preflight["firmware_capabilities"])
             self.assertEqual(workers.call_count, 5)
             self.assertEqual(storage.erased_template.call_count, 2)
 
@@ -778,11 +993,11 @@ class MatrixMcpTests(unittest.TestCase):
             preflighting, release_preflight, reporting, release, waiting, second_preflight = (
                 threading.Event() for _ in range(6))
             real_report = matrix._report
-            def report(output, recipe, rows, *, directory_fd):
+            def report(output, recipe, rows, *, directory_fd, evidence=None):
                 if recipe == first_recipe:
                     reporting.set()
                     self.assertTrue(release.wait(5))
-                return real_report(output, recipe, rows, directory_fd=directory_fd)
+                return real_report(output, recipe, rows, directory_fd=directory_fd, evidence=evidence)
             def run_second():
                 waiting.set()
                 return matrix.run(second, second_recipe, output_alias, preflight_only=True)

@@ -11,7 +11,7 @@ import time
 import uuid
 
 from . import DIR_FLAGS, AtlasError, Deadline, atomic_output, open_regular, path, private_dir, write_json
-from . import gestures, logs, packages, vision
+from . import diagnostics, gestures, logs, packages, vision
 from .client import is_uuid
 from .session import TMP_ROOT
 
@@ -178,22 +178,31 @@ def preflight(simulator, recipe):
             or not isinstance(config.get("devices"), list) or len(config["devices"]) != len(GEOMETRY)):
         raise AtlasError("invalid_recipe", "Expected a version 2 recipe with exactly five devices", exit_code=2)
     env = simulator.env
+    selected = tuple(dict.fromkeys(row["profile"] for row in config["devices"]
+                                   if isinstance(row, dict) and isinstance(row.get("profile"), str) and row["profile"]))
     doctor = env.doctor()
     if any(not available for name, available in doctor["checks"].items() if name != "library"):
-        raise AtlasError("matrix_environment", "Engine, Runtime or Python is unavailable", doctor=doctor)
-    env.library.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with private_dir(env.library):
-        pass
-    library = simulator.firmware()
+        raise AtlasError("matrix_environment", "Engine, Runtime or Python is unavailable", doctor=doctor,
+                         firmware_capabilities=diagnostics.firmware_report(env, (), selected))
+    try:
+        env.library.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with private_dir(env.library):
+            pass
+        library = simulator.firmware("capabilities", profiles=selected)
+    except (AtlasError, OSError, ValueError) as error:
+        raise AtlasError("matrix_environment", str(error),
+                         firmware_capabilities=diagnostics.firmware_report(env, (), selected)) from error
+    reports = library.get("firmware_capabilities", {})
     runtime = library.get("runtime", {})
     if runtime.get("ready") is not True:
-        raise AtlasError("matrix_environment", "Runtime did not validate the shared library and engine", runtime=runtime)
-    _, _, capabilities = _engine_storage(env)
-    if any(key not in capabilities for key in ("nandPersistence", "norPersistence", "virtualPeer")):
-        raise AtlasError("matrix_storage", "Engine lacks persistent NAND/NOR or virtual Bluetooth")
-    module = env.module("firmware_catalog")
-    catalog = module.FirmwareCatalog(env.firmware_catalog, env.library,
-                                     distribution="public" if runtime.get("profile") == "public" else "local")
+        raise AtlasError("matrix_environment", "Runtime did not validate the shared library and engine", runtime=runtime,
+                         firmware_capabilities=reports)
+    try:
+        module = env.module("firmware_catalog")
+        catalog = module.FirmwareCatalog(env.firmware_catalog, env.library,
+                                         distribution="public" if runtime.get("profile") == "public" else "local")
+    except (AtlasError, OSError, ValueError) as error:
+        raise AtlasError("matrix_environment", str(error), firmware_capabilities=reports) from error
     models, profiles, errors, resolved_profiles = [], [], [], []
     for row in config["devices"]:
         try:
@@ -206,6 +215,16 @@ def preflight(simulator, recipe):
                 raise AtlasError("invalid_recipe", "Model and profile entries must be unique")
             models.append(model)
             profiles.append(profile)
+            checked = reports.get(profile)
+            if not checked or checked.get("profileID") != profile:
+                raise AtlasError("matrix_storage", f"No diagnostics for exact profile {profile}")
+            ap = checked["apSHA256"]
+            if ap.get("matches") is not True or ap.get("actualSHA256") != row.get("ap_sha256"):
+                raise AtlasError("profile_mismatch", f"Measured AP SHA-256 does not match the matrix recipe for {profile}")
+            for name in diagnostics.CAPABILITIES:
+                capability = checked[name]
+                if capability.get("available") is not True:
+                    raise AtlasError(capability.get("code", "matrix_storage"), f"{profile} {name}: {capability.get('reason', 'unavailable')}")
             resolved = catalog.resolve_generic(profile) if catalog.imported_id(profile) else catalog.resolve_profile(profile)
             item = resolved["item"]
             actual = item.get("device") or item.get("model")
@@ -215,10 +234,6 @@ def preflight(simulator, recipe):
             if not matching_model or (item.get("width"), item.get("height")) != GEOMETRY[model]:
                 raise AtlasError("profile_mismatch", f"{profile} cannot represent {model}")
             _exact_row(row, resolved)
-            for capability in ("norPersistence", "virtualPeer"):
-                declaration = capabilities[capability]["profiles"].get(profile) or {}
-                if declaration.get("apSHA256") != row["ap_sha256"]:
-                    raise AtlasError("matrix_storage", f"Engine {capability} has no exact AP match for {profile}")
             steps = row.get("steps")
             if not isinstance(steps, list) or not steps:
                 raise AtlasError("invalid_recipe", "Device requires at least one business step")
@@ -245,8 +260,10 @@ def preflight(simulator, recipe):
                            "profile": row.get("profile") if isinstance(row, dict) else None,
                            "code": getattr(error, "code", "preflight_failed"), "message": str(error)})
     if errors:
-        raise AtlasError("matrix_preflight", "Matrix preflight failed; no instances were launched", failures=errors)
+        raise AtlasError("matrix_preflight", "Matrix preflight failed; no instances were launched", failures=errors,
+                         firmware_capabilities=reports)
     config["resolved_profiles"] = resolved_profiles
+    config["firmware_capabilities"] = reports
     return config
 
 
@@ -260,7 +277,8 @@ def _action(simulator, session, step, timeout, output):
         deadline = Deadline(timeout)
         if kwargs.get("settle"):
             deadline.pause(kwargs["settle"])
-        confirm = (lambda: gestures.tap(client, *point, timeout=min(10, deadline.check()))) if point else None
+        confirm = (lambda generation: gestures.tap(client, *point, expected_generation=generation,
+                                                    timeout=min(10, deadline.check()))) if point else None
         try:
             return packages.connect(client, timeout=deadline.check(), confirm=confirm)
         except AtlasError as error:
@@ -297,11 +315,15 @@ def _error(exception):
     return AtlasError("matrix_step_failed", str(exception)).result()
 
 
+def _device_evidence(env, config, profile):
+    return {**env.engine_selection(), "firmware_capabilities": config.get("firmware_capabilities", {}).get(profile)}
+
+
 def _row(simulator, config, device, directory, run_id, *, directory_fd=None):
     model = device["model"]
     name = "matrix-" + run_id + "-" + model
     result = {key: device[key] for key in ("model", "profile", "firmware", "ap_sha256", "build_id")}
-    result.update(alias=name, steps=[], reclaimed=True)
+    result.update(_device_evidence(simulator.env, config, device["profile"]), alias=name, steps=[], reclaimed=True)
     if directory_fd is None:
         directory.mkdir(mode=0o700)
 
@@ -451,17 +473,29 @@ def _reclaim(simulator, instance_id):
     return result
 
 
-def _report(directory, config, rows, issue=None, checked=None, *, directory_fd):
+def _report(directory, config, rows, issue=None, checked=None, *, directory_fd, evidence=None):
     value = {"ok": issue is None and all(row["ok"] for row in rows), "version": 2,
              "status": "preflight_failed" if issue else "preflight_passed" if checked is not None else "completed",
              "path": str(directory),
-             "recipe": str(config), "devices": rows}
+             "recipe": str(config), "devices": rows, **(evidence or {})}
     if checked is not None:
         value["preflight"] = checked
     if issue:
         value["preflight"] = issue
     write_json(directory / "summary.json", value, dir_fd=directory_fd)
     lines = ["# Atlas Hub 模拟器验收", "", "**结果** " + ("通过" if value["ok"] else "失败"), ""]
+    if evidence:
+        lines += [f"引擎 `{value['engine']}`（`{value['engine_source']}`）", ""]
+        for profile, diagnostic in value["firmware_capabilities"].items():
+            ap = diagnostic["apSHA256"]
+            digest = ap.get("actualSHA256") or ap.get("reason") or "未取得实测摘要"
+            lines.append(f"- `{profile}` AP SHA-256 `{digest}`")
+            for name in diagnostics.CAPABILITIES:
+                capability = diagnostic[name]
+                reason = (f"可用（{capability.get('source', '已校验')}）" if capability["available"]
+                          else f"{capability['code']} · {capability['reason']}")
+                lines.append(f"  - `{name}` {reason}")
+        lines.append("")
     if issue:
         lines.append(issue["error"]["message"])
         lines.extend(f"- {item['model']} ({item['profile']}) {item['message']}" for item in issue.get("failures", []))
@@ -504,16 +538,21 @@ def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
     with simulator.registry.library_lock("matrix-run"), _lock_output(output) as (output, output_fd):
         if os.listdir(output_fd):
             raise AtlasError("matrix_output_exists", "Matrix output must be an empty directory")
+        evidence = {**simulator.env.engine_selection(), "firmware_capabilities": {}}
         try:
             config = preflight(simulator, recipe)
+            evidence["firmware_capabilities"] = config.get("firmware_capabilities", {})
             free = _disk_space(simulator.env.library, output, reserve=ROW_RESERVE)
             if preflight_only:
                 verified = [{key: row[key] for key in ("model", "profile", "firmware", "ap_sha256", "build_id")}
                             for row in config["devices"]]
-                return _report(output, recipe, [], checked={"devices": verified, "freeBytes": free}, directory_fd=output_fd)
+                return _report(output, recipe, [], checked={"devices": verified, "freeBytes": free},
+                               directory_fd=output_fd, evidence=evidence)
             _warm_storage(simulator, config["resolved_profiles"])
         except (AtlasError, OSError, ValueError, TypeError) as error:
-            return _report(output, recipe, [], _error(error), directory_fd=output_fd)
+            issue = _error(error)
+            evidence["firmware_capabilities"] = issue.get("firmware_capabilities", evidence["firmware_capabilities"])
+            return _report(output, recipe, [], issue, directory_fd=output_fd, evidence=evidence)
         rows = []
         run_id = uuid.uuid4().hex[:10]
         stop = False
@@ -532,9 +571,10 @@ def run(simulator, recipe, output, *, jobs=1, preflight_only=False):
                     stop = not (result["reclaimed"] and result["diskVerified"])
                 except Exception as error:
                     stop = True
-                    result = {"model": model, **_error(error), "steps": []}
+                    result = {"model": model, **_device_evidence(simulator.env, config, row.get("profile")),
+                              **_error(error), "steps": []}
                     write_json(directory / "device.json", result, dir_fd=row_fd)
             finally:
                 os.close(row_fd)
             rows.append(result)
-        return _report(output, recipe, rows, directory_fd=output_fd)
+        return _report(output, recipe, rows, directory_fd=output_fd, evidence=evidence)

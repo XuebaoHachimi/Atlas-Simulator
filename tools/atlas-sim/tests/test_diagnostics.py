@@ -100,7 +100,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         session.mkdir(mode=0o700)
         identity = {"engineManifestSHA256": self.engine["sha256"], "runtimeCapabilities": self.manifest,
                     "ap": {"path": str(self.ap), "sha256": self.ap_sha},
-                    "instanceStorage": {"virtualPeerEnabled": False, "norPersistent": True,
+                    "instanceStorage": {"available": True, "virtualPeerEnabled": False, "norPersistent": True,
                                         "virtualPeerReason": "session uses an external controller"}}
         write_json(session / "backend-plan.json", {"approvalDigest": "approval", "profileID": self.profile,
                    "spec": {"engine_root": str(self.env.engine)}, "identity": identity})
@@ -112,6 +112,23 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         self.assertEqual(report["engine_source"], "app-session")
         self.assertTrue(report["apSHA256"]["matches"])
         self.assertEqual(report["firmware_capabilities"]["virtualPeer"]["reason"], "session uses an external controller")
+        self.assertTrue(report["firmware_capabilities"]["norPersistence"]["available"])
+
+    def test_temporary_session_reports_engine_nor_but_has_no_instance_storage(self):
+        session = self.env.engine.parent / "temporary-session"
+        session.mkdir(mode=0o700)
+        identity = {"engineManifestSHA256": self.engine["sha256"], "runtimeCapabilities": self.manifest,
+                    "ap": {"path": str(self.ap), "sha256": self.ap_sha}}
+        write_json(session / "backend-plan.json", {"approvalDigest": "approval", "profileID": self.profile,
+                   "spec": {"engine_root": str(self.env.engine)}, "identity": identity})
+        state = {"profileID": self.profile, "approvalDigest": "approval", "guestConnectSupported": False}
+        item = {"id": "fixture", "borrowed": False, "session": str(session), "environment": self.env.pins()}
+        report = diagnostics.session_firmware(self.env, item, state)["firmware_capabilities"]
+        self.assertFalse(report["available"])
+        self.assertFalse(report["norPersistence"]["available"])
+        self.assertFalse(report["norPersistence"]["bound"])
+        self.assertEqual(report["norPersistence"]["reason"], "未绑定实例存储")
+        self.assertTrue(report["norPersistence"]["engine"]["available"])
 
 
 class ReadinessTests(unittest.TestCase):

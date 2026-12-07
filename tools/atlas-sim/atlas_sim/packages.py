@@ -23,7 +23,7 @@ def inspect(env, source, profile=None):
 
 
 def _peer(client, command, deadline, options=None, *, limit=None):
-    remaining = deadline.check()
+    remaining = deadline.remaining()
     if limit is not None:
         remaining = min(remaining, limit)
     if remaining < 1.1:
@@ -70,20 +70,25 @@ def _ready(client, deadline, confirm=None, *, evidence=None):
             state = readiness.wait_peer(client, host, deadline, verify_ready=False)
             if _binding(state) == bound and state.get("guestConfirmationPending") is True:
                 readiness.check_generation(client, deadline, generation)
-                confirm()
+                confirm(generation)
                 confirm = None
             continue
         if (not connect_sent and state.get("authenticated") is not True
                 and state.get("connectAvailable") is True
                 and phase in (None, "idle", "disconnected", "failed", "error")):
             readiness.check_generation(client, deadline, generation)
-            connect_sent = True
             try:
                 state = _peer(client, "guest-connect", deadline, bound)
             except AtlasError as error:
                 if not (readiness.transient(error) or error.code in _UNKNOWN):
                     raise
+                connect_sent = error.details.get("requestMayHaveBeenSent") is not False
+                if not connect_sent:
+                    deadline.pause(.2)
+                    readiness.check_generation(client, deadline, generation)
                 state = readiness.wait_peer(client, host, deadline, verify_ready=False)
+            else:
+                connect_sent = True
             continue
         if phase in ("failed", "error") and (connect_sent or state.get("connectAvailable") is not False):
             details = state.get("failure")
@@ -116,7 +121,7 @@ def _unknown(command, message, operation_id=None, **extra):
                       action=command, operationID=operation_id, **extra)
 
 
-def _operate(client, command, operation_kind, deadline, bound, **arguments):
+def _operate(client, command, operation_kind, deadline, bound, *, request_id=None, **arguments):
     try:
         limit = max(1.1, min(10, deadline.remaining() * .6)) if command == "guest-install" else None
         accepted = _peer(client, command, deadline, {**bound, **arguments}, limit=limit)
@@ -130,14 +135,19 @@ def _operate(client, command, operation_kind, deadline, bound, **arguments):
     operation_id = accepted.get("operationID")
     if not is_uuid(operation_id):
         raise _unknown(command, "Guest returned no valid operationID", receipt=accepted)
-    return _operation_result(client, command, operation_kind, deadline, bound, operation_id, accepted)
+    if request_id is not None and accepted.get("requestID", request_id) != request_id:
+        raise _unknown(command, "Guest acknowledged a different installation request")
+    return _operation_result(client, command, operation_kind, deadline, bound, operation_id, accepted,
+                             request_id=request_id, source_sha256=arguments.get("sha256"))
 
 
-def _operation_result(client, command, operation_kind, deadline, bound, operation_id, accepted):
+def _operation_result(client, command, operation_kind, deadline, bound, operation_id, accepted, *,
+                      request_id=None, source_sha256=None, observed=None, recovered=False):
     while True:
         try:
-            current = client.request("guest-operation", {**bound, "operationID": operation_id},
-                                     timeout=min(3, deadline.check()))
+            current = observed if observed is not None else client.request(
+                "guest-operation", {**bound, "operationID": operation_id}, timeout=min(3, deadline.check()))
+            observed = None
         except (AtlasError, KeyboardInterrupt) as error:
             if not (isinstance(error, AtlasError) and operation_kind == "install" and readiness.transient(error)
                     and deadline.remaining()):
@@ -157,6 +167,13 @@ def _operation_result(client, command, operation_kind, deadline, bound, operatio
             or receipt.get("operationID") != operation_id or receipt.get("backendKind") != "guest"
             or receipt.get("state") != state):
         raise _unknown(command, "Missing or inconsistent terminal guest receipt", operation_id, receipt=current)
+    if request_id is not None and any(row.get("requestID", request_id) != request_id for row in (current, receipt)):
+        raise _unknown(command, "Guest receipt refers to a different installation request", operation_id)
+    actual_source = receipt.get("sourcePackageSHA256")
+    if (operation_kind == "install" and actual_source != source_sha256
+            and (state == "completed" or recovered or actual_source is not None)):
+        raise _unknown(command, "Guest receipt does not bind staged bytes: sourcePackageSHA256 differs", operation_id,
+                       receipt=receipt)
     if state == "failed":
         raise AtlasError("guest_operation_failed", str(receipt.get("error") or "Guest reported failure"),
                          status="failed", operationID=operation_id, receipt=receipt)
@@ -254,23 +271,30 @@ def _select(client, identifier, deadline, bound):
 
 
 def _install_inventory(env, client, staged, deadline, bound):
-    report = inspect(env, staged, client.descriptor.get("profileID"))
-    metadata = report.get("metadata") or {}
-    kind, key, version = ("quickapp", "packageName", "versionCode") if report.get("format") == "rpk" else ("watchface", "faceID", "version")
-    target = metadata.get(key)
-    if not isinstance(target, str) or not target:
-        return None
-    inventory = _inventory(client, kind, deadline, bound)["receipt"]
-    return {"operationID": inventory["operationID"], "kind": kind, "packageID": target,
-            "matchingEntries": [entry for entry in inventory["inventory"] if entry["id"] == target
-                                and (metadata.get(version) is None or entry.get("version") == metadata[version])]}
+    try:
+        report = inspect(env, staged, client.descriptor.get("profileID"))
+        metadata = report.get("metadata") or {}
+        kind, key, version = ("quickapp", "packageName", "versionCode") if report.get("format") == "rpk" else ("watchface", "faceID", "version")
+        target = metadata.get(key)
+        if not isinstance(target, str) or not target:
+            return None
+        inventory = _inventory(client, kind, deadline, bound)["receipt"]
+    except AtlasError as error:
+        return {"status": error.details.get("status", "failed"), "operationID": error.details.get("operationID"),
+                "error": {"code": error.code, "message": str(error)}, "receipt": error.details.get("receipt")}
+    return {"status": "completed", "operationID": inventory["operationID"], "kind": kind, "packageID": target,
+            "receipt": inventory, "matchingEntries": [
+                entry for entry in inventory["inventory"] if entry["id"] == target
+                and (metadata.get(version) is None or entry.get("version") == metadata[version])]}
 
 
-def _recover_install(env, client, deadline, bound, evidence, staged, digest, failure):
+def _recover_install(env, client, deadline, bound, evidence, staged, digest, request_id, failure):
     if failure.details.get("operationID") or not deadline.remaining():
         raise failure
     host = evidence["host"]
-    previous = evidence["peer"].get("operation") or {}
+    previous = evidence["peer"].get("operation")
+    previous_id = previous.get("operationID") if isinstance(previous, dict) else None
+    correlated_id = None
     try:
         for attempt in range(3):
             try:
@@ -282,20 +306,36 @@ def _recover_install(env, client, deadline, bound, evidence, staged, digest, fai
             else:
                 if _binding(peer) != bound:
                     raise AtlasError("stale_generation", "Guest link changed before install readback")
-                operation = peer.get("operation") or {}
+                operation = peer.get("operation")
+                if operation is not None and not isinstance(operation, dict):
+                    raise AtlasError("guest_protocol", "Guest status returned an invalid operation record")
+                operation = operation or {}
                 operation_id = operation.get("operationID")
-                if operation_id and operation_id != previous.get("operationID"):
+                if operation_id and operation_id != previous_id:
                     break
             if attempt < 2:
                 deadline.pause(.2)
-        if (operation.get("kind") == "install" and operation.get("packageSHA256") == digest
-                and is_uuid(operation_id) and operation_id != previous.get("operationID")):
+        if (operation.get("kind") == "install" and is_uuid(operation_id)
+                and operation_id != previous_id):
+            observed = None
+            echoed = operation.get("requestID")
+            if echoed is None:
+                # Some peers may only echo the submission identity in the
+                # operation lookup. Never match on the device-side digest.
+                observed = client.request("guest-operation", {**bound, "operationID": operation_id},
+                                          timeout=min(3, deadline.check()))
+                receipt = observed.get("receipt")
+                if observed.get("operationID") == operation_id and observed.get("kind") == "install":
+                    echoed = observed.get("requestID") or (receipt.get("requestID") if isinstance(receipt, dict) else None)
+            if echoed != request_id:
+                failure.details["recovery_error"] = "Runtime did not correlate the observed install with this request"
+                raise failure
+            correlated_id = operation_id
             result = _operation_result(client, "guest-install", "install", deadline, bound, operation_id,
-                                       {"operationID": operation_id})
-            if result["receipt"].get("sourcePackageSHA256") == digest:
-                result["recovery"] = {"source": "guest-operation", "submission_acknowledged": False}
-                return result
-            failure.details.update(operationID=operation_id, recovery_error="Installation receipt SHA-256 differs")
+                                       {"operationID": operation_id, "requestID": request_id}, request_id=request_id,
+                                       source_sha256=digest, observed=observed, recovered=True)
+            result["recovery"] = {"source": "guest-operation", "submission_acknowledged": False}
+            return result
         elif (peer.get("authenticated") is True and peer.get("transportReady") is True
               and (not operation or (operation.get("kind") == "inventory" and operation.get("state") == "completed"))):
             # Inventory can only corroborate what's present, and replaces the
@@ -303,14 +343,14 @@ def _recover_install(env, client, deadline, bound, evidence, staged, digest, fai
             inventory = _install_inventory(env, client, staged, deadline, bound)
             if inventory is not None:
                 failure.details["inventory_evidence"] = inventory
-        elif operation_id == previous.get("operationID"):
+        elif operation_id == previous_id:
             failure.details["recovery_error"] = "Guest still reports an operation from before this install"
     except AtlasError as error:
-        if error.code == "guest_operation_failed":
+        if error is failure or error.code == "guest_operation_failed":
             raise
         failure.details.update(recovery_error=str(error))
-        if is_uuid(error.details.get("operationID")):
-            failure.details["operationID"] = error.details["operationID"]
+        if correlated_id is not None:
+            failure.details["operationID"] = correlated_id
     raise failure
 
 
@@ -319,6 +359,9 @@ def install(env, client, source, *, select=False, identifier=None, timeout=90, e
     evidence = {}
     bound = _ready(client, deadline, evidence=evidence)
     staged, digest = _stage(client, source)
+    # UUID.bin already travels with the installation on legacy Runtime. A peer
+    # with correlation support echoes the UUID as requestID in operation data.
+    request_id = staged.stem
     retained = False
     try:
         if expected_sha256 is not None and digest != expected_sha256:
@@ -335,24 +378,28 @@ def install(env, client, source, *, select=False, identifier=None, timeout=90, e
             source_id = target
         try:
             result = _operate(client, "guest-install", "install", deadline, bound,
-                              fileName=staged.name, sha256=digest)
+                              request_id=request_id, fileName=staged.name, sha256=digest)
         except AtlasError as error:
             if error.code != "guest_outcome_unknown":
                 raise
             retained = True
-            error.details.update(incoming=str(staged), sha256=digest)
-            result = _recover_install(env, client, deadline, bound, evidence, staged, digest, error)
-            retained = False
+            error.details.update(incoming=str(staged), sha256=digest, requestID=request_id)
+            try:
+                result = _recover_install(env, client, deadline, bound, evidence, staged, digest, request_id, error)
+            except AtlasError as readback:
+                retained = readback.code != "guest_operation_failed"
+                raise
+            else:
+                retained = False
         receipt = result["receipt"]
         _require(result, receipt.get("guestInstallerAccepted") is True,
                  "Guest installer acceptance is unverified")
         if receipt.get("packageKind") == "quickapp" or path(source).suffix.lower() == ".rpk":
             _quickapp_readback(client, result, digest)
-        result.update(sha256=digest, selected=False)
+        result.update(sha256=digest, packageSHA256=receipt.get("packageSHA256"), requestID=request_id, selected=False)
         if select:
             device_id = receipt.get("packageID")
             _require(result, receipt.get("sourcePackageID") == source_id
-                     and receipt.get("sourcePackageSHA256") == digest
                      and isinstance(device_id, str) and FACE_ID.fullmatch(device_id) is not None,
                      "Guest installation receipt does not bind staged bytes to a device watchface ID")
             try:

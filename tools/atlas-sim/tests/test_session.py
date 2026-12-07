@@ -1191,6 +1191,11 @@ class PreparationTests(unittest.TestCase):
             with self.assertRaises(AtlasError) as returned:
                 self.sim.up("band")
             self.assertEqual(returned.exception.code, "helper_exited")
+            layers = returned.exception.details["readiness"]
+            self.assertEqual(layers["control"]["stage"], "socket_publication")
+            self.assertEqual(layers["control"]["code"], "helper_exited")
+            self.assertEqual(layers["first_frame"]["state"], "not_probed")
+            self.assertEqual(layers["bluetooth"]["state"], "not_probed")
             item = self.sim.registry.session("band")
             self.assertIs(item["start_requested"], False)
             self.assertEqual(item["helper_pid"], helper.pid)

@@ -290,7 +290,8 @@ def run(sim, args):
             key: value for key, value in vars(args).items() if key in keys})
     if cmd == "pkg":
         if act == "connect":
-            confirm = (lambda: gestures.tap(client, *args.confirm, timeout=min(10, args.timeout))) if args.confirm else None
+            confirm = (lambda generation: gestures.tap(client, *args.confirm, expected_generation=generation,
+                                                        timeout=min(10, args.timeout))) if args.confirm else None
             return packages.connect(client, timeout=args.timeout, confirm=confirm)
         if act == "install":
             result = packages.install(env, client, args.source, select=args.select, identifier=args.identifier,

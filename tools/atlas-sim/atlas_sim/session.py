@@ -781,21 +781,27 @@ class Simulator:
             if occupancy:
                 occupancy.update(item)
             self.registry.save_session(item)
-            while not (session / "control.sock").exists():
-                if helper.poll() is not None:
-                    raise AtlasError("helper_exited", f"Runtime helper exited; see {root / 'helper.log'}")
-                deadline.pause(.05)
-            control = self.client_for(item)
-            deadline.check()
-            item["start_requested"] = True
-            self.registry.save_session(item)
+            boot = {"host_generation": None, "control": {"state": "pending", "stage": "socket_publication"},
+                    "first_frame": {"state": "not_probed"}, "bluetooth": {"state": "not_probed"}}
             try:
+                while not (session / "control.sock").exists():
+                    if helper.poll() is not None:
+                        raise AtlasError("helper_exited", f"Runtime helper exited; see {root / 'helper.log'}")
+                    deadline.pause(.05)
+                boot["control"]["stage"] = "runtime_start"
+                control = self.client_for(item)
+                deadline.check()
+                item["start_requested"] = True
+                self.registry.save_session(item)
                 state = _start(control, deadline)
-            except AtlasError as error:
-                boot = readiness.state_layers(error.details.get("receipt", {}))
+            except (AtlasError, OSError, ValueError) as error:
+                if not isinstance(error, AtlasError):
+                    error = AtlasError("up_failed", str(error))
+                receipt = error.details.get("receipt") or {}
+                boot["host_generation"] = receipt.get("generation")
                 boot["control"].update(state="unready", code=error.code, reason=str(error))
                 error.details.update(readiness=boot)
-                raise
+                raise error
             item.update(phase="starting", generation=state.get("generation"))
             self.registry.save_session(item)
             boot = readiness.state_layers(state)

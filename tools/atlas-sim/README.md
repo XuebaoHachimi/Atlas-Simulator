@@ -74,7 +74,7 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 - `accepted` 表示后台录制已启动。文件证据以 `record stop` 返回的 `completed` 为准。
 - 表盘安装以原生安装器回执 `guestInstallerAccepted: true` 为准。 `--select` 会核对源包 ID 和 SHA-256，激活设备分配的 ID，再读回该条目的 `current: true`。
 - `pkg connect` 等待固件认证和传输就绪。`n67 3.1.175` 首次配对时，在模拟器画面点蓝色确认键。无界面自动化可传 `--confirm 249 435`，Q66 .139 使用 `--confirm 106 477`。CLI 仅在同一连接代次等待配对确认时点击一次。使用 `down --commit` 或 `reboot` 将配对状态和设备存储一并提交。
-- 安装回执丢失时，CLI 优先按操作 ID 和暂存包 SHA-256 回查。只有库存证据时仍返回 `unknown_outcome`，并保留可用的操作 ID、库存、暂存路径和 SHA-256。
+- 安装回执必须匹配操作 ID 和源包 `sourcePackageSHA256`。提交应答丢失时，还须匹配 Runtime 回传的请求 UUID。旧 Runtime 无法确认归属时，CLI 返回 `unknown_outcome`，保留暂存路径和摘要，跳过自动选择。库存回查结果单独记录在 `inventory_evidence`。
 - `stopped_uncommitted` 表明进程组已经回收，工作存储仍待提交或诊断。查看 `transactionID` 和 `receipt`。
 
 SDK 与 CLI 共用实现。可以在仓库根目录调用 SDK。

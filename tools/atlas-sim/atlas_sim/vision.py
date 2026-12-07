@@ -88,7 +88,14 @@ def wait_stable_frame(env, client, generation, deadline):
             if error.code != "frame_not_ready":
                 raise
             frame = None
-        if identity(client, deadline.check()) != (client.id, generation, True):
+        try:
+            confirmed = identity(client, deadline.check())
+        except AtlasError as error:
+            if error.code not in {"bridge_closed", "bridge_io", "timeout"} or not deadline.remaining():
+                raise
+            deadline.pause(.1)
+            continue
+        if confirmed != (client.id, generation, True):
             raise AtlasError("start_unconfirmed", "Guest stopped or changed before the framebuffer became ready")
         if frame is not None:
             return frame[0]
