@@ -313,14 +313,15 @@ class PackageTests(unittest.TestCase):
             self.assertIn("sourcePackageSHA256", str(caught.exception))
             self.assertNotIn("guest-select", [call.args[0] for call in request.call_args_list])
 
-    def test_lost_acceptance_uses_operation_id_when_only_receipt_echoes_request(self):
+    def test_lost_acceptance_polls_running_operation_until_only_terminal_echoes_request(self):
         digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
         operation = {"kind": "install", "operationID": self.operation, "packageSHA256": "a" * 64}
         for source_digest in (digest, "b" * 64):
             request_id = None
+            polls = 0
 
             def reply(command, arguments=None, **_kwargs):
-                nonlocal request_id
+                nonlocal request_id, polls
                 if command == "status":
                     return self.host
                 if command == "guest-status":
@@ -328,11 +329,16 @@ class PackageTests(unittest.TestCase):
                 if command == "guest-install":
                     request_id = Path(arguments["fileName"]).stem
                     return {}
+                self.assertEqual(command, "guest-operation")
                 self.assertEqual(arguments["operationID"], self.operation)
+                polls += 1
+                if polls <= 2:
+                    return {**operation, "state": "running", "receipt": None}
                 return self._operation("install", guestInstallerAccepted=True, requestID=request_id,
                                        sourcePackageSHA256=source_digest, packageSHA256=operation["packageSHA256"])
 
-            with self.subTest(source_digest=source_digest), patch.object(self.client, "request", side_effect=reply) as request:
+            with self.subTest(source_digest=source_digest), patch.object(self.client, "request", side_effect=reply) as request, \
+                 patch("atlas_sim.time.sleep"):
                 if source_digest == digest:
                     result = packages.install(self.env, self.client, self.source)
                     self.assertEqual(result["operationID"], self.operation)
@@ -342,7 +348,40 @@ class PackageTests(unittest.TestCase):
                         packages.install(self.env, self.client, self.source)
                     self.assertEqual(caught.exception.code, "guest_outcome_unknown")
                     self.assertIn("sourcePackageSHA256", caught.exception.details["recovery_error"])
-            self.assertEqual([call.args[0] for call in request.call_args_list].count("guest-operation"), 1)
+            calls = [call.args[0] for call in request.call_args_list]
+            self.assertEqual(calls.count("guest-operation"), 3)
+            self.assertEqual(calls.count("guest-install"), 1)
+
+    def test_uncorrelated_running_operation_expires_at_the_original_deadline(self):
+        operation = {"kind": "install", "operationID": self.operation, "state": "running", "receipt": None}
+        calls = []
+        elapsed = 0
+
+        def pause(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def reply(command, arguments=None, **_kwargs):
+            calls.append(command)
+            if command == "status":
+                return self.host
+            if command == "guest-status":
+                return {**self.ready, "operation": operation} if "guest-install" in calls else self.ready
+            if command == "guest-install":
+                return {}
+            self.assertEqual(command, "guest-operation")
+            self.assertEqual(arguments["operationID"], self.operation)
+            return operation
+
+        with patch.object(self.client, "request", side_effect=reply), patch("atlas_sim.time.sleep", side_effect=pause), \
+             patch("atlas_sim.time.monotonic", side_effect=lambda: elapsed):
+            with self.assertRaises(AtlasError) as caught:
+                packages.install(self.env, self.client, self.source, timeout=2)
+        self.assertEqual(caught.exception.code, "guest_outcome_unknown")
+        self.assertIsNone(caught.exception.details["operationID"])
+        self.assertEqual(elapsed, 2)
+        self.assertGreater(calls.count("guest-operation"), 1)
+        self.assertEqual(calls.count("guest-install"), 1)
 
     def test_inventory_after_lost_install_records_matching_version_without_claiming_success(self):
         self.source = self.source.with_suffix(".rpk")
@@ -457,6 +496,31 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "stale_generation")
             self.assertEqual(calls.count("input"), 0 if already_restarted else 1)
             send.assert_not_called()
+
+    def test_sdk_connect_accepts_legacy_no_argument_pairing_confirmation(self):
+        pending = {**self.ready, "authenticated": False, "transportReady": False,
+                   "authPhase": "awaiting_guest_confirmation", "guestConfirmationPending": True}
+        calls = []
+        replies = [self.host, pending, pending, self.host, pending, self.ready, self.host, self.ready]
+        with patch.object(self.client, "request", side_effect=replies), patch("atlas_sim.time.sleep"):
+            result = packages.connect(self.client, confirm=lambda: calls.append("confirmed"))
+        self.assertEqual(calls, ["confirmed"])
+        self.assertEqual(result, self.ready)
+
+    def test_sdk_pairing_does_not_retry_a_callback_that_raises_type_error(self):
+        pending = {**self.ready, "authenticated": False, "transportReady": False,
+                   "authPhase": "awaiting_guest_confirmation", "guestConfirmationPending": True}
+        calls = []
+
+        def confirm(generation):
+            calls.append(generation)
+            raise TypeError("error in callback body")
+
+        with patch.object(self.client, "request", side_effect=[self.host, pending, pending, self.host]), \
+             patch("atlas_sim.time.sleep"):
+            with self.assertRaisesRegex(TypeError, "error in callback body"):
+                packages.connect(self.client, confirm=confirm)
+        self.assertEqual(calls, [self.host["generation"]])
 
     def test_install_acceptance_is_boolean_verified_not_just_completed(self):
         responses = [*self._connected(), {"operationID": self.operation}, self._operation("install", guestInstallerAccepted=1)]

@@ -1,11 +1,12 @@
 from dataclasses import replace
 import hashlib
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from support import fixture, simulator_at
-from atlas_sim import AtlasError, Deadline, cli, diagnostics, readiness, write_json
+from support import fixture, make_session, simulator_at
+from atlas_sim import AtlasError, Deadline, cli, diagnostics, matrix, readiness, write_json
 from atlas_sim.env import Environment
 
 
@@ -17,6 +18,8 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         self.sim = simulator_at(root)
         self.env = replace(self.sim.env, engine=root / "dist/Engine", engine_source="ATLAS_SIM_ENGINE")
         self.sim.env = self.env
+        native = self.env.module("minative")
+        self.peer_runtime = self.env.module("virtual_peer")
         self.env.engine.mkdir(parents=True)
         (self.env.engine / "project").mkdir()
         self.qemu = self.env.engine / "qemu"
@@ -41,6 +44,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         self.storage.checked_capabilities.side_effect = lambda declaration, _: declaration
         self.storage._nor_capability.side_effect = lambda declaration, profile, *_: declaration["profiles"][profile]
         modules = {"bundled_runtime": Mock(_manifest=Mock(return_value=self.engine)), "instance_storage": self.storage,
+                   "minative": native,
                    "firmware_catalog": Mock(FirmwareCatalog=Mock(return_value=self.catalog))}
         patcher = patch.object(Environment, "module", side_effect=modules.__getitem__)
         patcher.start()
@@ -70,6 +74,57 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         self.assertTrue(row["available"])
         self.assertEqual(row["norPersistence"]["source"], "ap-derived")
         self.assertEqual(row["virtualPeer"]["source"], "ap-derived")
+
+    def test_derived_virtual_peer_respects_profile_limit_and_matrix_reports_the_failure(self):
+        catalog = Path(__file__).resolve().parents[3] / "engine/capabilities.json"
+        peer_table = json.loads(catalog.read_text())["virtualPeer"]
+        peer_table.update(qemuSHA256=self.core_sha, profiles={})
+        self.manifest["virtualPeer"] = peer_table
+        self.manifest["norPersistence"]["profiles"].clear()
+        profiles = peer_table["profiles"]
+        entries = [f"miwear.watch.n67cn@1.2.{index}@{index:012x}" for index in range(64)]
+        for key in entries[:63]:
+            profiles[key] = {"apSHA256": self.ap_sha}
+
+        def check(declaration, core_sha):
+            if "virtualPeer" in declaration:
+                self.peer_runtime.checked_capability(declaration["virtualPeer"], core_sha)
+            return declaration
+
+        self.storage.checked_capabilities.side_effect = check
+        row = diagnostics.FirmwareDiagnostics(self.env).profile(self.profile)
+        self.assertTrue(row["available"])
+        self.assertEqual(len(profiles), 63)
+        self.assertTrue(any(len(call.args[0].get("virtualPeer", {}).get("profiles", {})) == 64
+                            for call in self.storage.checked_capabilities.call_args_list))
+
+        profiles[entries[63]] = {"apSHA256": self.ap_sha}
+        row = diagnostics.FirmwareDiagnostics(self.env).profile(self.profile)
+        self.assertTrue(row["norPersistence"]["available"])
+        self.assertFalse(row["available"])
+        self.assertEqual(row["virtualPeer"]["code"], "profile_table_full")
+        self.assertEqual(row["virtualPeer"]["maxProfiles"], 64)
+
+        root = self.env.engine.parent
+        recipe = root / "recipe.json"
+        devices = [{"model": model, "profile": self.profile if model == "n67" else f"miwear.watch.{model}cn@4.5.6@c0ffee123456",
+                    "ap_sha256": self.ap_sha} for model in matrix.GEOMETRY]
+        write_json(recipe, {"version": 2, "devices": devices})
+        listing = {"ok": True, "items": [], "runtime": {"ready": True}}
+        with patch.object(Environment, "doctor", return_value={"checks": {"engine": True}}), \
+             patch.object(Environment, "call", return_value=listing), patch.object(self.sim, "up") as up:
+            result = matrix.run(self.sim, recipe, root / "report", preflight_only=True)
+        up.assert_not_called()
+        self.assertEqual(result["status"], "preflight_failed")
+        self.assertIn("profile_table_full", [entry["code"] for entry in result["preflight"]["failures"] if entry["model"] == "n67"])
+        self.assertEqual(result["firmware_capabilities"][self.profile]["virtualPeer"], row["virtualPeer"])
+        self.assertIn(row["virtualPeer"]["reason"], (root / "report/report.md").read_text())
+
+        del profiles[entries[63]]
+        profiles[self.profile] = {"apSHA256": self.ap_sha}
+        row = diagnostics.FirmwareDiagnostics(self.env).profile(self.profile)
+        self.assertTrue(row["available"])
+        self.assertEqual(row["virtualPeer"]["source"], "manifest")
 
     def test_bad_ap_bytes_report_mismatch_for_both_capabilities(self):
         self.ap.write_bytes(b"changed bytes")
@@ -129,6 +184,39 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         self.assertFalse(report["norPersistence"]["bound"])
         self.assertEqual(report["norPersistence"]["reason"], "未绑定实例存储")
         self.assertTrue(report["norPersistence"]["engine"]["available"])
+
+    def test_stopped_binding_uses_verified_digest_or_old_session_descriptor(self):
+        session = self.env.engine.parent / "stopped-session"
+        descriptor = make_session(session)
+        binding = {"available": True, "norPersistent": True}
+        identity = {"engineManifestSHA256": self.engine["sha256"], "runtimeCapabilities": self.manifest,
+                    "ap": {"path": str(self.ap), "sha256": self.ap_sha}, "instanceStorage": binding}
+        digest = self.env.module("minative")._digest(identity)
+        descriptor.update(profileID=self.profile, instanceStorage=binding, approvalDigest=digest)
+        write_json(session / "session.json", descriptor)
+        plan = {"approvalDigest": digest, "profileID": self.profile, "identity": identity}
+        write_json(session / "backend-plan.json", plan)
+        item = {"id": descriptor["id"], "profile": self.profile, "borrowed": False, "session": str(session),
+                "phase": "stopped", "environment": self.env.pins()}
+        state = {"hostProcessRunning": False}
+        for checkpoint in (state, {**state, "approvalDigest": digest}):
+            with self.subTest(checkpoint=checkpoint), patch.object(self.sim, "resolve_session", return_value={**item, "stopped": checkpoint}):
+                nor = self.sim.status("band")["firmware_capabilities"]["norPersistence"]
+            self.assertTrue(nor["bound"])
+            self.assertTrue(nor["available"])
+
+        # Reusing the approval string does not authorize changes to the plan.
+        write_json(session / "backend-plan.json", {**plan, "identity": {**identity, "unverifiedChange": True}})
+        nor = diagnostics.session_firmware(self.env, item, state)["firmware_capabilities"]["norPersistence"]
+        self.assertEqual(nor["code"], "instance_storage_unverified")
+        self.assertEqual(nor["reason"], "绑定未核实")
+        self.assertIsNone(nor["bound"])
+
+        write_json(session / "backend-plan.json", plan)
+        (session / "session.json").unlink()
+        nor = diagnostics.session_firmware(self.env, item, state)["firmware_capabilities"]["norPersistence"]
+        self.assertFalse(nor["available"])
+        self.assertEqual(nor["reason"], "绑定未核实")
 
 
 class ReadinessTests(unittest.TestCase):

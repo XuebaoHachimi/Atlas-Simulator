@@ -7,8 +7,10 @@ from pathlib import Path
 import subprocess
 
 from . import AtlasError, local_json, open_regular
+from .client import Client
 
 CAPABILITIES = ("norPersistence", "virtualPeer")
+_PROFILE_TABLE_LIMIT = 64
 _ERRORS = (AtlasError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 _LAYOUT_READER = """
 import json, sys
@@ -108,7 +110,9 @@ class FirmwareDiagnostics:
         capability = self.capabilities[name]
         if not capability["available"]:
             return capability
-        declared = capability["declaration"]["profiles"].get(profile)
+        table = capability["declaration"]
+        profiles = table["profiles"]
+        declared = profiles.get(profile)
         if declared is not None and declared["apSHA256"] != ap_sha:
             return unavailable("ap_sha256_mismatch", "Engine declaration expects different AP bytes",
                                expectedAPSHA256=declared["apSHA256"])
@@ -117,13 +121,12 @@ class FirmwareDiagnostics:
                 return unavailable(layout["code"], layout["reason"], declared=declared is not None)
             if declared is None and layout is None:
                 return unavailable("profile_not_declared", "Engine manifest lacks this exact profile")
-            if declared is None and len(capability["declaration"]["profiles"]) >= 64:
+            if declared is None and len(profiles) >= _PROFILE_TABLE_LIMIT:
                 return unavailable("profile_table_full", "Engine has no room for an AP-derived NOR profile")
             observed = layout["layout"] if layout is not None else None
             try:
-                table = capability["declaration"]
                 if declared is None:
-                    table = {**table, "profiles": {**table["profiles"], profile: observed}}
+                    table = {**table, "profiles": {**profiles, profile: observed}}
                 checked = self.storage._nor_capability(table, profile, ap_sha, self.core_sha)
             except ValueError as error:
                 return unavailable("nor_layout_invalid", str(error))
@@ -136,6 +139,15 @@ class FirmwareDiagnostics:
             return unavailable("profile_not_declared", "Engine has no virtual-peer declaration for this exact profile")
         if layout is None or not layout["available"]:
             return unavailable("nor_required", "Virtual peer requires persistent NOR", norReason=(layout or {}).get("code"))
+        if declared is None:
+            if len(profiles) >= _PROFILE_TABLE_LIMIT:
+                return unavailable("profile_table_full", "Engine has no room for an AP-derived virtualPeer profile",
+                                   maxProfiles=_PROFILE_TABLE_LIMIT)
+            extended = {**table, "profiles": {**profiles, profile: {"apSHA256": ap_sha}}}
+            try:
+                self.storage.checked_capabilities({"virtualPeer": extended}, self.core_sha)
+            except _ERRORS as error:
+                return unavailable("capability_invalid", str(error))
         return {"available": True, "source": "manifest" if declared is not None else "ap-derived"}
 
     def profile(self, profile, *, prepared=None):
@@ -181,7 +193,9 @@ def firmware_report(env, items, profiles=()):
     return {profile: diagnostics.profile(profile) for profile in dict.fromkeys(ids)}
 
 
-def _session_nor(engine_capability, binding):
+def _session_nor(engine_capability, binding, *, verified):
+    if not verified or (binding is not None and not isinstance(binding, dict)):
+        return unavailable("instance_storage_unverified", "绑定未核实", bound=None, enabled=None, engine=engine_capability)
     if not binding:
         return unavailable("instance_storage_unbound", "未绑定实例存储", bound=False, enabled=False, engine=engine_capability)
     if binding.get("available") is not True or binding.get("norPersistent") is not True:
@@ -190,41 +204,58 @@ def _session_nor(engine_capability, binding):
     return {**engine_capability, "bound": True, "enabled": True, "engine": engine_capability}
 
 
+def _session_plan(env, item, state, profile):
+    if not item.get("id") or not profile:
+        return {}
+    try:
+        root = Path(item["session"])
+        plan = local_json(root, "backend-plan.json", 16 << 20, private=True)
+        identity = plan.get("identity")
+        if plan.get("profileID") != profile or not isinstance(identity, dict):
+            return {}
+        approval = state.get("approvalDigest")
+        if state.get("hostProcessRunning") is False:
+            if approval is None:
+                descriptor = Client(root, item["id"]).descriptor
+                if (descriptor.get("profileID") != profile
+                        or descriptor.get("instanceStorage") != identity.get("instanceStorage")):
+                    return {}
+                approval = descriptor.get("approvalDigest")
+            if approval != env.module("minative")._digest(identity):
+                return {}
+        if isinstance(approval, str) and approval == plan.get("approvalDigest"):
+            return plan
+    except _ERRORS:
+        pass
+    return {}
+
+
 def session_firmware(env, item, state):
     """Report a borrowed App's prepared Engine, even if the CLI selects a different one."""
     profile = state.get("profileID") or item.get("profile")
-    plan = identity = {}
-    if item.get("id"):
-        try:
-            candidate = local_json(Path(item["session"]), "backend-plan.json", 16 << 20, private=True)
-            approval = state.get("approvalDigest")
-            if (candidate.get("profileID") == profile and isinstance(approval, str)
-                    and candidate.get("approvalDigest") == approval):
-                plan = candidate
-                identity = plan.get("identity") or {}
-        except _ERRORS:
-            pass
+    plan = _session_plan(env, item, state, profile)
+    identity = plan.get("identity", {})
+    binding = identity.get("instanceStorage")
     if item["borrowed"] or not item.get("environment"):
         root = plan.get("spec", {}).get("engine_root")
         if not isinstance(root, str) or not Path(root).is_absolute():
             capabilities = _capability_failures("engine_unverified", "Session did not expose its prepared Engine")
-            capabilities["norPersistence"] = _session_nor(capabilities["norPersistence"], identity.get("instanceStorage"))
+            capabilities["norPersistence"] = _session_nor(capabilities["norPersistence"], binding, verified=bool(plan))
             return {"engine": None, "engine_source": "unverified-session", "profileID": profile,
                     "apSHA256": {"status": "unavailable", "matches": None},
                     "firmware_capabilities": capabilities}
         env = replace(env, engine=Path(root).resolve(), engine_source="app-session" if item.get("verified_app") else "attached-session")
     if not profile:
         capabilities = _capability_failures("profile_unverified", "Session did not expose its firmware profile")
-        capabilities["norPersistence"] = _session_nor(capabilities["norPersistence"], None)
+        capabilities["norPersistence"] = _session_nor(capabilities["norPersistence"], None, verified=False)
         return {**env.engine_selection(), "profileID": profile, "firmware_capabilities": capabilities}
     diagnostics = FirmwareDiagnostics(env, read_layout=not item["borrowed"])
     report = diagnostics.profile(profile, prepared=identity if identity.get("ap") else None)
     pinned_sha = identity.get("engineManifestSHA256")
     if diagnostics.manifest_sha and pinned_sha and diagnostics.manifest_sha != pinned_sha:
         report.update(_capability_failures("engine_changed_since_preparation", "Current Engine differs from the session's prepared Engine"))
-    binding = identity.get("instanceStorage") or {}
-    report["norPersistence"] = _session_nor(report["norPersistence"], binding)
-    if report["virtualPeer"]["available"] and binding.get("virtualPeerEnabled") is False:
+    report["norPersistence"] = _session_nor(report["norPersistence"], binding, verified=bool(plan))
+    if report["virtualPeer"]["available"] and isinstance(binding, dict) and binding.get("virtualPeerEnabled") is False:
         reason = binding.get("virtualPeerReason") or "virtualPeer is disabled in this session"
         report["virtualPeer"] = unavailable("session_capability_disabled", reason)
     if state.get("guestConnectSupported") is False and report["virtualPeer"]["available"]:

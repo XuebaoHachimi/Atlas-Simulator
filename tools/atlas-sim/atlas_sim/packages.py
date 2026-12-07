@@ -1,5 +1,6 @@
 """Native guest package operations, with explicit uncertain outcomes."""
 import hashlib
+from inspect import signature
 import math
 import os
 import re
@@ -43,6 +44,20 @@ def _binding(status):
     return {"expected_session_id": sid, "expected_generation": generation}
 
 
+def _confirm_pairing(confirm, generation):
+    try:
+        parameters = signature(confirm)
+    except (TypeError, ValueError):
+        confirm()
+        return
+    try:
+        parameters.bind()
+    except TypeError:
+        confirm(generation)
+    else:
+        confirm()
+
+
 def _ready(client, deadline, confirm=None, *, evidence=None):
     host = readiness.wait_control(client, deadline)
     generation = host["generation"]
@@ -70,7 +85,7 @@ def _ready(client, deadline, confirm=None, *, evidence=None):
             state = readiness.wait_peer(client, host, deadline, verify_ready=False)
             if _binding(state) == bound and state.get("guestConfirmationPending") is True:
                 readiness.check_generation(client, deadline, generation)
-                confirm(generation)
+                _confirm_pairing(confirm, generation)
                 confirm = None
             continue
         if (not connect_sent and state.get("authenticated") is not True
@@ -142,12 +157,11 @@ def _operate(client, command, operation_kind, deadline, bound, *, request_id=Non
 
 
 def _operation_result(client, command, operation_kind, deadline, bound, operation_id, accepted, *,
-                      request_id=None, source_sha256=None, observed=None, recovered=False):
+                      request_id=None, source_sha256=None, recovered=False):
     while True:
         try:
-            current = observed if observed is not None else client.request(
-                "guest-operation", {**bound, "operationID": operation_id}, timeout=min(3, deadline.check()))
-            observed = None
+            current = client.request("guest-operation", {**bound, "operationID": operation_id},
+                                     timeout=min(3, deadline.check()))
         except (AtlasError, KeyboardInterrupt) as error:
             if not (isinstance(error, AtlasError) and operation_kind == "install" and readiness.transient(error)
                     and deadline.remaining()):
@@ -167,13 +181,17 @@ def _operation_result(client, command, operation_kind, deadline, bound, operatio
             or receipt.get("operationID") != operation_id or receipt.get("backendKind") != "guest"
             or receipt.get("state") != state):
         raise _unknown(command, "Missing or inconsistent terminal guest receipt", operation_id, receipt=current)
-    if request_id is not None and any(row.get("requestID", request_id) != request_id for row in (current, receipt)):
-        raise _unknown(command, "Guest receipt refers to a different installation request", operation_id)
+    if request_id is not None:
+        echoes = [row["requestID"] for row in (accepted, current, receipt) if "requestID" in row]
+        if any(echo != request_id for echo in echoes):
+            raise _unknown(command, "Guest receipt refers to a different installation request", operation_id)
+        if recovered and not echoes:
+            raise _unknown(command, "Runtime did not correlate the observed install with this request")
     actual_source = receipt.get("sourcePackageSHA256")
     if (operation_kind == "install" and actual_source != source_sha256
             and (state == "completed" or recovered or actual_source is not None)):
         raise _unknown(command, "Guest receipt does not bind staged bytes: sourcePackageSHA256 differs", operation_id,
-                       receipt=receipt)
+                       receipt=receipt, requestID=request_id)
     if state == "failed":
         raise AtlasError("guest_operation_failed", str(receipt.get("error") or "Guest reported failure"),
                          status="failed", operationID=operation_id, receipt=receipt)
@@ -317,23 +335,19 @@ def _recover_install(env, client, deadline, bound, evidence, staged, digest, req
                 deadline.pause(.2)
         if (operation.get("kind") == "install" and is_uuid(operation_id)
                 and operation_id != previous_id):
-            observed = None
             echoed = operation.get("requestID")
-            if echoed is None:
-                # Some peers may only echo the submission identity in the
-                # operation lookup. Never match on the device-side digest.
-                observed = client.request("guest-operation", {**bound, "operationID": operation_id},
-                                          timeout=min(3, deadline.check()))
-                receipt = observed.get("receipt")
-                if observed.get("operationID") == operation_id and observed.get("kind") == "install":
-                    echoed = observed.get("requestID") or (receipt.get("requestID") if isinstance(receipt, dict) else None)
-            if echoed != request_id:
+            if echoed is not None and echoed != request_id:
                 failure.details["recovery_error"] = "Runtime did not correlate the observed install with this request"
                 raise failure
-            correlated_id = operation_id
+            accepted = {"operationID": operation_id}
+            if echoed == request_id:
+                correlated_id = operation_id
+                accepted["requestID"] = request_id
+            # The first poll can be running with no receipt. Keep querying
+            # the same candidate, and require correlation before using a result.
             result = _operation_result(client, "guest-install", "install", deadline, bound, operation_id,
-                                       {"operationID": operation_id, "requestID": request_id}, request_id=request_id,
-                                       source_sha256=digest, observed=observed, recovered=True)
+                                       accepted, request_id=request_id, source_sha256=digest, recovered=True)
+            result["accepted"]["requestID"] = request_id
             result["recovery"] = {"source": "guest-operation", "submission_acknowledged": False}
             return result
         elif (peer.get("authenticated") is True and peer.get("transportReady") is True
@@ -351,6 +365,8 @@ def _recover_install(env, client, deadline, bound, evidence, staged, digest, req
         failure.details.update(recovery_error=str(error))
         if correlated_id is not None:
             failure.details["operationID"] = correlated_id
+        elif error.details.get("requestID") == request_id:
+            failure.details["operationID"] = error.details.get("operationID")
     raise failure
 
 

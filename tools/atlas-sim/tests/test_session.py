@@ -297,6 +297,8 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(err.exception.code, "stop_unverified")
             finish.assert_not_called()
             result.write_bytes(original)
+            recovered = self.sim._recover_stopped(self.item, self.sim.env)
+            self.assertEqual(recovered["approvalDigest"], plan["approvalDigest"])
             done = self.sim.down("band", commit=True)
         self.assertTrue(done["committed"])
         self.assertEqual((destination / "uart0.log").read_bytes(), b"full log")

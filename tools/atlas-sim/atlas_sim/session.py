@@ -1209,7 +1209,7 @@ class Simulator:
             client = self.client_for(item)
             run = self._verified_completion_run(item, env, client)
             state = {"hostProcessRunning": False, "cleanup": "reaped", "generation": item.get("generation"),
-                     "runRoot": str(run)}
+                     "runRoot": str(run), "approvalDigest": client.descriptor["approvalDigest"]}
             with logs.run_directory(client, state):
                 return state
         except (AtlasError, OSError, ValueError, KeyError, TypeError) as error:
