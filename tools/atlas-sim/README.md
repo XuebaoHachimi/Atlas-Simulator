@@ -35,11 +35,13 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 
 使用 `firmware list` 获取已导入的精确 profile，`firmware inspect FILE` 检查固件，`firmware import FILE [--model MODEL]` 导入。实例创建生成固定 UUID。会话可按别名、会话 UUID、实例 UUID 或 App 显示名称选择。
 
+`doctor`、`status` 和 `firmware list` 会报告当前引擎路径、固件精确 ID、AP SHA-256 与能力诊断。可用 `ATLAS_SIM_ENGINE="$PWD/dist/Engine" "$SIM" firmware capabilities PROFILE [PROFILE ...] --json` 离线预检指定固件。全部指定 profile 的 AP、NOR 布局和虚拟对端通过检查时退出码为 `0`。
+
 - `instance list` 合并 CLI 和 App 的记录。 `instance create` 默认同步到 App。 `--no-sync-app` 只写 CLI，之后可用 `instance sync` 显式双向同步。App 原名会保留，CLI 别名使用 ASCII。
 - `instance delete TARGET` 删除闲置实例及其实例数据。 `--keep-app` 只解绑 CLI 别名并保留 App 记录及磁盘数据，后续同步会保留解绑状态。遇到 `instance_busy` 时先在原启动方完成停机结算。
 - 对已存在的实例，`up NAME --profile PROFILE` 可切换同一硬件型号的固件版本。未知别名配合 `--profile` 可启动临时实例。App 实例尚未选择固件时，需要传入 `--profile`。ESP32 实例在 App 内启动。固件不支持虚拟蓝牙对端时，会忽略继承的虚拟身份，并拒绝命令行显式指定的虚拟身份。
 - 启动参数按显式 CLI 参数、外部参数设置、App 记录、Runtime 默认值的顺序生效。可用 `--skip-oobe` / `--no-skip-oobe` 及成对的 `--virtual-serial` / `--virtual-address` 覆盖，覆盖值会随本次冷重启继承。
-- `up` 等待 Runtime 控制端点和首个有效帧。 `--gdb-wait` 暂停 CPU，只等控制端点。用 `wait-frame` 验证非黑画面，用业务回执验证设备行为。
+- `up` 在同一启动代际等待控制端点、首个有效帧和受支持的虚拟蓝牙端点。`readiness.bluetooth` 会区分可配对、待确认和已认证可传输。`--gdb-wait` 暂停 CPU，只等控制端点。用 `wait-frame` 验证非黑画面，用业务回执验证设备行为。
 - `down --commit` 等进程组确认回收，检查原事务的 `transactionID` 和 `committed: true`，再归档日志、退出 helper、释放容器。提交和归档意图在发送 `stop` 前落盘。中断后可直接用 `down NAME` 接续，容器释放前会重新验证所有登记的最终归档。
 - Runtime 已写入可核验的回滚回执时，使用 `down NAME --discard` 归档并释放。结果未知时保留会话与事务 ID。没有会话和事务的失败准备记录自动回收。
 - 首次停机时，持久实例执行 `down` 会保留原事务并返回 `stopped_uncommitted`。用 `down --commit` 接续。 `reboot` 提交并冷启动同一实例 UUID。
@@ -72,7 +74,7 @@ SIM=./tools/atlas-sim/bin/atlas-sim
 - `accepted` 表示后台录制已启动。文件证据以 `record stop` 返回的 `completed` 为准。
 - 表盘安装以原生安装器回执 `guestInstallerAccepted: true` 为准。 `--select` 会核对源包 ID 和 SHA-256，激活设备分配的 ID，再读回该条目的 `current: true`。
 - `pkg connect` 等待固件认证和传输就绪。`n67 3.1.175` 首次配对时，在模拟器画面点蓝色确认键。无界面自动化可传 `--confirm 249 435`，Q66 .139 使用 `--confirm 106 477`。CLI 仅在同一连接代次等待配对确认时点击一次。使用 `down --commit` 或 `reboot` 将配对状态和设备存储一并提交。
-- 遇到 `unknown_outcome` 时检查返回的 `operationID`（如有）及设备状态。SDK 不会重发设备写请求。暂存路径和 SHA-256 随未知安装结果返回。
+- 安装回执丢失时，CLI 优先按操作 ID 和暂存包 SHA-256 回查。只有库存证据时仍返回 `unknown_outcome`，并保留可用的操作 ID、库存、暂存路径和 SHA-256。
 - `stopped_uncommitted` 表明进程组已经回收，工作存储仍待提交或诊断。查看 `transactionID` 和 `receipt`。
 
 SDK 与 CLI 共用实现。可以在仓库根目录调用 SDK。

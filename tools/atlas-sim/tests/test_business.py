@@ -39,10 +39,13 @@ class EnvironmentTests(unittest.TestCase):
             with patch.dict(os.environ, clear=True), \
                  patch("atlas_sim.env._ATLAS_ENGINE", atlas), patch("atlas_sim.env._LEGACY_ENGINE", legacy):
                 self.assertEqual(Environment.discover().engine, legacy)
+                self.assertEqual(Environment.discover().engine_source, "default-legacy-app")
                 atlas.mkdir(parents=True)
                 self.assertEqual(Environment.discover().engine, atlas)
+                self.assertEqual(Environment.discover().engine_source, "default-atlas-app")
                 with patch.dict(os.environ, {"ATLAS_SIM_ENGINE": str(explicit)}):
                     self.assertEqual(Environment.discover().engine, explicit)
+                    self.assertEqual(Environment.discover().engine_source, "ATLAS_SIM_ENGINE")
 
 
 class PackageTests(unittest.TestCase):
@@ -147,13 +150,15 @@ class PackageTests(unittest.TestCase):
             calls.append(command)
             if command == "status":
                 return self.host
-            self.assertGreater(timeout, args["connectionTimeoutSeconds"])
             if command == "guest-status":
+                self.assertIsNone(args)
                 number = calls.count(command)
                 if number <= 2:
                     return {**self.ready, "authenticated": False, "authPhase": "idle",
                             "connectAvailable": number == 2}
                 return {**self.ready, "generation": 4}
+            if command != "guest-operation":
+                self.assertGreater(timeout, args["connectionTimeoutSeconds"])
             self.assertEqual(args["expected_session_id"], "peer")
             self.assertEqual(args["expected_generation"], 3 if command == "guest-connect" else 4)
             if command == "guest-connect":
@@ -179,7 +184,7 @@ class PackageTests(unittest.TestCase):
              patch("atlas_sim.packages.inspect", return_value={"metadata": {"faceID": self.target_id}}):
             result = packages.install(self.env, self.client, self.source, select=True)
         self.assertTrue(result["selected"])
-        self.assertEqual(calls, ["status", "guest-status", "guest-status", "status", "guest-connect",
+        self.assertEqual(calls, ["status", "guest-status", "status", "guest-status", "status", "guest-connect",
                                  "guest-status", "status", "guest-install", "guest-operation",
                                  "guest-select", "guest-operation"])
         self.assertEqual(list((self.session / "incoming").iterdir()), [])
@@ -204,7 +209,7 @@ class PackageTests(unittest.TestCase):
         )
         for accepted in outcomes:
             with self.subTest(accepted=accepted), patch.object(self.client, "request",
-                    side_effect=[*self._connected(), accepted, AtlasError("timeout", "poll failed")]) as request:
+                    side_effect=[*self._connected(), accepted, AtlasError("guest_protocol", "readback unavailable")]) as request:
                 with self.assertRaises(AtlasError) as caught:
                     packages.install(self.env, self.client, self.source)
                 error = caught.exception
@@ -213,6 +218,65 @@ class PackageTests(unittest.TestCase):
                 self.assertTrue(Path(error.details["incoming"]).is_file())
                 actions = [call.args[0] for call in request.call_args_list]
                 self.assertEqual(actions.count("guest-install"), 1)
+
+    def test_install_recovers_lost_acceptance_and_transient_receipt_by_operation_id(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        peer = {**self.ready, "operation": {"kind": "install", "operationID": self.operation, "packageSHA256": digest}}
+        terminal = self._operation("install", guestInstallerAccepted=True, sourcePackageSHA256=digest)
+        replies = [*self._connected(), AtlasError("guest_outcome_unknown", "lost acknowledgement"), self.host, self.ready,
+                   self.host, peer,
+                   AtlasError("bridge_closed", "lost poll reply"), terminal]
+        with patch.object(self.client, "request", side_effect=replies) as request:
+            result = packages.install(self.env, self.client, self.source)
+        self.assertEqual(result["recovery"], {"source": "guest-operation", "submission_acknowledged": False})
+        self.assertEqual(result["operationID"], self.operation)
+        actions = [call.args[0] for call in request.call_args_list]
+        self.assertEqual(actions.count("guest-install"), 1)
+        self.assertEqual(actions.count("guest-operation"), 2)
+        self.assertEqual(list((self.session / "incoming").iterdir()), [])
+
+    def test_inventory_after_lost_install_records_matching_version_without_claiming_success(self):
+        self.source = self.source.with_suffix(".rpk")
+        self.source.write_bytes(b"rpk fixture")
+        entry = {"id": "test.quickapp", "version": 8, "fingerprint": "abcd"}
+        inventory = self._operation("inventory", guestInventoryVerified=True, readOnly=True, inventoryKind="quickapp",
+                                    inventory=[entry, {**entry, "version": 7}])
+        replies = [*self._connected(), AtlasError("guest_outcome_unknown", "lost acknowledgement"),
+                   *([self.host, self.ready] * 3), {"operationID": self.operation}, inventory]
+        with patch.object(self.client, "request", side_effect=replies) as request, \
+             patch.object(packages, "inspect", return_value={"format": "rpk", "metadata": {"packageName": entry["id"], "versionCode": 8}}):
+            with self.assertRaises(AtlasError) as caught:
+                packages.install(self.env, self.client, self.source)
+        self.assertEqual(caught.exception.code, "guest_outcome_unknown")
+        self.assertEqual(caught.exception.details["inventory_evidence"]["matchingEntries"], [entry])
+        self.assertTrue(Path(caught.exception.details["incoming"]).exists())
+        self.assertEqual([call.args[0] for call in request.call_args_list].count("guest-install"), 1)
+
+    def test_recovery_does_not_use_preexisting_operation_for_the_same_bytes(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        old_peer = {**self.ready, "operation": {"kind": "install", "operationID": self.operation, "packageSHA256": digest}}
+        replies = [self.host, old_peer, self.host, {}, *([self.host, old_peer] * 3)]
+        with patch.object(self.client, "request", side_effect=replies) as request:
+            with self.assertRaises(AtlasError) as caught:
+                packages.install(self.env, self.client, self.source)
+        self.assertEqual(caught.exception.code, "guest_outcome_unknown")
+        self.assertIsNone(caught.exception.details["operationID"])
+        self.assertEqual([call.args[0] for call in request.call_args_list],
+                         ["status", "guest-status", "status", "guest-install", *(["status", "guest-status"] * 3)])
+
+    def test_immediate_install_waits_for_control_hci_and_authenticated_transport(self):
+        ready = {**self.ready, "profileID": "exact", "generation": 4}
+        host = {**self.host, "profileID": "exact", "guestConnectSupported": True, "adapterState": "running"}
+        idle = {**ready, "generation": 3, "authPhase": "idle", "authenticated": False, "transportReady": False}
+        replies = [AtlasError("bridge_io", "socket missing"), {**host, "adapterState": "starting"}, host,
+                   AtlasError("guest_transport", "peer socket missing"), host, idle, host,
+                   {**idle, "connectAvailable": True}, host, {**idle, "authPhase": "connecting"}, ready, host,
+                   {"operationID": self.operation}, self._operation("install", guestInstallerAccepted=True)]
+        with patch.object(self.client, "request", side_effect=replies) as request, patch("atlas_sim.time.sleep"):
+            result = packages.install(self.env, self.client, self.source)
+        self.assertEqual(result["status"], "completed")
+        install = next(call for call in request.call_args_list if call.args[0] == "guest-install")
+        self.assertEqual(install.args[1]["expected_generation"], 4)
 
     def test_install_acceptance_is_boolean_verified_not_just_completed(self):
         responses = [*self._connected(), {"operationID": self.operation}, self._operation("install", guestInstallerAccepted=1)]

@@ -12,6 +12,8 @@ from threading import Lock
 from . import AtlasError, path
 
 _TOOL = Path(__file__).resolve().parents[1]
+_REPO = _TOOL.parent.parent
+_RUNTIME = _REPO / "Sources/AzkiSimulator/Runtime/azki-simulator.py"
 _ATLAS_ENGINE = Path("/Applications/Atlas Simulator.app/Contents/Resources/Engine")
 _LEGACY_ENGINE = Path("/Applications/Azki Simulator.app/Contents/Resources/Engine")
 DEFAULT_LIBRARY = Path.home() / "Library/Application Support/com.hachimi.atlas.simulator/FirmwareLibrary"
@@ -25,6 +27,7 @@ class Environment:
     runtime: Path
     home: Path
     python: Path
+    engine_source: str = "configured"
 
     @classmethod
     def discover(cls):
@@ -32,22 +35,40 @@ class Environment:
             return path(os.environ.get("ATLAS_SIM_" + name, default)).resolve()
 
         engine_setting = os.environ.get("ATLAS_SIM_ENGINE")
-        if not engine_setting:
-            engine_setting = _ATLAS_ENGINE if _ATLAS_ENGINE.is_dir() else _LEGACY_ENGINE
+        if engine_setting:
+            source = "ATLAS_SIM_ENGINE"
+        elif _ATLAS_ENGINE.is_dir():
+            engine_setting, source = _ATLAS_ENGINE, "default-atlas-app"
+        else:
+            engine_setting, source = _LEGACY_ENGINE, "default-legacy-app"
         engine = path(engine_setting).resolve()
-        runtime = setting("RUNTIME", _TOOL.parent.parent / "Sources/AzkiSimulator/Runtime/azki-simulator.py")
+        runtime = setting("RUNTIME", _RUNTIME)
         if runtime.is_dir():
             runtime /= "azki-simulator.py"
         python = engine / "python/bin/python3.12"
         return cls(engine, setting("LIBRARY", DEFAULT_LIBRARY), runtime,
                    setting("HOME", Path.home() / ".atlas-sim"),
-                   python if os.access(python, os.X_OK) else Path(sys.executable))
+                   python if os.access(python, os.X_OK) else Path(sys.executable), source)
 
     def pins(self):
         return {key: str(getattr(self, key)) for key in ("engine", "library", "runtime", "python")}
 
     def pinned(self, pins):
-        return Environment(*(Path(pins[key]) for key in ("engine", "library", "runtime")), self.home, Path(pins["python"]))
+        return Environment(*(Path(pins[key]) for key in ("engine", "library", "runtime")), self.home,
+                           Path(pins["python"]), pins.get("engine_source", "session-pinned"))
+
+    def engine_selection(self):
+        return {"engine": str(self.engine.resolve()), "engine_source": self.engine_source}
+
+    @property
+    def firmware_catalog(self):
+        sibling = self.engine.parent / "Firmware"
+        checkout = _REPO / "engine"
+        if (self.engine_source not in ("default-atlas-app", "default-legacy-app", "app-session")
+                and self.runtime == _RUNTIME and not (sibling / "catalog.json").exists()
+                and (checkout / "catalog.json").is_file()):
+            return checkout
+        return sibling
 
     def tool(self, *names):
         for name in names:
@@ -64,13 +85,16 @@ class Environment:
                   "library": self.library.is_dir() and os.access(self.library, os.R_OK | os.X_OK),
                   "runtime": self.runtime.is_file(),
                   "python": sys.version_info >= (3, 10) and os.access(self.python, os.X_OK)}
-        return {"ok": all(checks.values()), "checks": checks, **self.pins(), "home": str(self.home),
+        return {"ok": all(checks.values()), "checks": checks, **self.pins(), **self.engine_selection(), "home": str(self.home),
                 "ffmpeg": self.tool("ffmpeg"), "addr2line": self.tool("arm-none-eabi-addr2line", "llvm-addr2line")}
 
     def command(self, action, *args, bundled=False):
         if not self.runtime.is_file():
             raise AtlasError("runtime_unavailable", f"Runtime script not found: {self.runtime}")
-        command = [str(self.python), "-I", "-S", "-B", str(self.runtime), action, *map(str, args)]
+        command = [str(self.python), "-I", "-S", "-B"]
+        if bundled and action in {"prepare-bundled", "library-catalog", "library-import"} and self.firmware_catalog != self.engine.parent / "Firmware":
+            command += [str(_TOOL / "atlas_sim/runtime_entry.py"), str(self.firmware_catalog)]
+        command += [str(self.runtime), action, *map(str, args)]
         if bundled:
             command += ["--engine-root", str(self.engine), "--library-root", str(self.library)]
         return command

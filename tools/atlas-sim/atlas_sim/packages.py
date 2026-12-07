@@ -5,7 +5,7 @@ import os
 import re
 import uuid
 
-from . import AtlasError, Deadline, open_regular, path, private_dir
+from . import AtlasError, Deadline, open_regular, path, private_dir, readiness
 from .client import is_uuid
 
 MAX_BYTES = 32 << 20
@@ -22,10 +22,12 @@ def inspect(env, source, profile=None):
         raise AtlasError(getattr(error, "code", "package_invalid"), str(error)) from error
 
 
-def _peer(client, command, deadline, options=None):
+def _peer(client, command, deadline, options=None, *, limit=None):
     remaining = deadline.check()
+    if limit is not None:
+        remaining = min(remaining, limit)
     if remaining < 1.1:
-        raise AtlasError("timeout", "Insufficient time for another guest request", exit_code=3)
+        raise AtlasError("timeout", "Insufficient time for another guest request", exit_code=3, requestMayHaveBeenSent=False)
     margin = min(15, max(.1, remaining / 3))
     inner = min(300, max(1, math.floor(remaining - margin)))
     return client.request(command, {**(options or {}), "connectionTimeoutSeconds": inner},
@@ -41,17 +43,10 @@ def _binding(status):
     return {"expected_session_id": sid, "expected_generation": generation}
 
 
-def _host_generation(client, deadline):
-    host = client.request("status", timeout=deadline.check())
-    generation = host.get("generation")
-    if host.get("hostProcessRunning") is not True or type(generation) is not int:
-        raise AtlasError("guest_unavailable", "Guest operations require an active host generation")
-    return generation
-
-
-def _ready(client, deadline, confirm=None):
-    host_generation = _host_generation(client, deadline)
-    state = _peer(client, "guest-status", deadline)
+def _ready(client, deadline, confirm=None, *, evidence=None):
+    host = readiness.wait_control(client, deadline)
+    generation = host["generation"]
+    state = readiness.wait_peer(client, host, deadline, verify_ready=False)
     peer_profile = state.get("profileID")
     connect_sent = False
     while True:
@@ -60,27 +55,35 @@ def _ready(client, deadline, confirm=None):
         bound = _binding(state)
         if peer_profile is not None and state.get("profileID") != peer_profile:
             raise AtlasError("stale_generation", "Guest profile changed during connection")
+        if state.get("externalBridge") is not None:
+            raise AtlasError("guest_external_bridge", "An external Bluetooth bridge owns this guest link", receipt=state)
         if state.get("authenticated") is True and state.get("transportReady") is True:
-            if _host_generation(client, deadline) != host_generation:
-                raise AtlasError("stale_generation", "Host session restarted during guest authentication")
+            readiness.check_generation(client, deadline, generation)
+            if evidence is not None:
+                evidence.update(host=host, peer=state)
             return bound
         phase = state.get("authPhase")
         if confirm is not None and state.get("guestConfirmationPending") is True:
             # Confirm only while the same guest is still waiting, after its
             # UI has had time to render the button.
             deadline.pause(1)
-            state = _peer(client, "guest-status", deadline)
+            state = readiness.wait_peer(client, host, deadline, verify_ready=False)
             if _binding(state) == bound and state.get("guestConfirmationPending") is True:
+                readiness.check_generation(client, deadline, generation)
                 confirm()
                 confirm = None
             continue
         if (not connect_sent and state.get("authenticated") is not True
                 and state.get("connectAvailable") is True
                 and phase in (None, "idle", "disconnected", "failed", "error")):
-            if _host_generation(client, deadline) != host_generation:
-                raise AtlasError("stale_generation", "Host session restarted before guest connection")
+            readiness.check_generation(client, deadline, generation)
             connect_sent = True
-            state = _peer(client, "guest-connect", deadline, bound)
+            try:
+                state = _peer(client, "guest-connect", deadline, bound)
+            except AtlasError as error:
+                if not (readiness.transient(error) or error.code in _UNKNOWN):
+                    raise
+                state = readiness.wait_peer(client, host, deadline, verify_ready=False)
             continue
         if phase in ("failed", "error") and (connect_sent or state.get("connectAvailable") is not False):
             details = state.get("failure")
@@ -90,18 +93,19 @@ def _ready(client, deadline, confirm=None):
                              receipt=state)
         try:
             deadline.pause(.2)
-            state = _peer(client, "guest-status", deadline)
+            state = readiness.wait_peer(client, host, deadline, verify_ready=False)
         except AtlasError as error:
-            if error.code in ("timeout", "guest_timeout"):
+            if error.code in ("timeout", "guest_timeout", "guest_bluetooth_timeout"):
                 raise AtlasError("guest_auth_timeout", "Guest authentication did not become transport-ready",
-                                 exit_code=3, receipt=state) from error
+                                 exit_code=3, receipt=state, bluetooth=readiness.peer_layer(state)) from error
             raise
 
 
 def connect(client, *, timeout=90, confirm=None):
     deadline = Deadline(timeout)
-    bound = _ready(client, deadline, confirm=confirm)
-    state = _peer(client, "guest-status", deadline)
+    evidence = {}
+    bound = _ready(client, deadline, confirm=confirm, evidence=evidence)
+    state = readiness.peer_status(client, deadline, evidence["host"])
     if _binding(state) != bound or state.get("transportReady") is not True or state.get("authenticated") is not True:
         raise AtlasError("stale_generation", "Guest link changed after authentication")
     return state
@@ -114,26 +118,36 @@ def _unknown(command, message, operation_id=None, **extra):
 
 def _operate(client, command, operation_kind, deadline, bound, **arguments):
     try:
-        accepted = _peer(client, command, deadline, {**bound, **arguments})
+        limit = max(1.1, min(10, deadline.remaining() * .6)) if command == "guest-install" else None
+        accepted = _peer(client, command, deadline, {**bound, **arguments}, limit=limit)
     except KeyboardInterrupt as error:
         raise _unknown(command, "Interrupted while submitting the guest request") from error
     except AtlasError as error:
-        if error.details.get("requestMayHaveBeenSent") or error.code in _UNKNOWN:
+        sent = error.details.get("requestMayHaveBeenSent")
+        if sent is True or (sent is None and error.code in _UNKNOWN):
             raise _unknown(command, str(error)) from error
         raise
     operation_id = accepted.get("operationID")
     if not is_uuid(operation_id):
         raise _unknown(command, "Guest returned no valid operationID", receipt=accepted)
+    return _operation_result(client, command, operation_kind, deadline, bound, operation_id, accepted)
+
+
+def _operation_result(client, command, operation_kind, deadline, bound, operation_id, accepted):
     while True:
         try:
-            current = _peer(client, "guest-operation", deadline, {**bound, "operationID": operation_id})
+            current = client.request("guest-operation", {**bound, "operationID": operation_id},
+                                     timeout=min(3, deadline.check()))
         except (AtlasError, KeyboardInterrupt) as error:
-            raise _unknown(command, str(error) or "Interrupted while polling guest operation", operation_id) from error
-        state = current.get("state")
-        if current.get("operationID") != operation_id or current.get("kind") != operation_kind:
-            raise _unknown(command, "Guest operation identity differs", operation_id, receipt=current)
-        if state != "running":
-            break
+            if not (isinstance(error, AtlasError) and operation_kind == "install" and readiness.transient(error)
+                    and deadline.remaining()):
+                raise _unknown(command, str(error) or "Interrupted while polling guest operation", operation_id) from error
+        else:
+            state = current.get("state")
+            if current.get("operationID") != operation_id or current.get("kind") != operation_kind:
+                raise _unknown(command, "Guest operation identity differs", operation_id, receipt=current)
+            if state != "running":
+                break
         try:
             deadline.pause(.2)
         except (AtlasError, KeyboardInterrupt) as error:
@@ -239,9 +253,71 @@ def _select(client, identifier, deadline, bound):
                     "Guest did not confirm the target watchface as current")
 
 
+def _install_inventory(env, client, staged, deadline, bound):
+    report = inspect(env, staged, client.descriptor.get("profileID"))
+    metadata = report.get("metadata") or {}
+    kind, key, version = ("quickapp", "packageName", "versionCode") if report.get("format") == "rpk" else ("watchface", "faceID", "version")
+    target = metadata.get(key)
+    if not isinstance(target, str) or not target:
+        return None
+    inventory = _inventory(client, kind, deadline, bound)["receipt"]
+    return {"operationID": inventory["operationID"], "kind": kind, "packageID": target,
+            "matchingEntries": [entry for entry in inventory["inventory"] if entry["id"] == target
+                                and (metadata.get(version) is None or entry.get("version") == metadata[version])]}
+
+
+def _recover_install(env, client, deadline, bound, evidence, staged, digest, failure):
+    if failure.details.get("operationID") or not deadline.remaining():
+        raise failure
+    host = evidence["host"]
+    previous = evidence["peer"].get("operation") or {}
+    try:
+        for attempt in range(3):
+            try:
+                readiness.check_generation(client, deadline, host["generation"])
+                peer = readiness.peer_status(client, deadline, host)
+            except AtlasError as error:
+                if not readiness.transient(error) or attempt == 2:
+                    raise
+            else:
+                if _binding(peer) != bound:
+                    raise AtlasError("stale_generation", "Guest link changed before install readback")
+                operation = peer.get("operation") or {}
+                operation_id = operation.get("operationID")
+                if operation_id and operation_id != previous.get("operationID"):
+                    break
+            if attempt < 2:
+                deadline.pause(.2)
+        if (operation.get("kind") == "install" and operation.get("packageSHA256") == digest
+                and is_uuid(operation_id) and operation_id != previous.get("operationID")):
+            result = _operation_result(client, "guest-install", "install", deadline, bound, operation_id,
+                                       {"operationID": operation_id})
+            if result["receipt"].get("sourcePackageSHA256") == digest:
+                result["recovery"] = {"source": "guest-operation", "submission_acknowledged": False}
+                return result
+            failure.details.update(operationID=operation_id, recovery_error="Installation receipt SHA-256 differs")
+        elif (peer.get("authenticated") is True and peer.get("transportReady") is True
+              and (not operation or (operation.get("kind") == "inventory" and operation.get("state") == "completed"))):
+            # Inventory can only corroborate what's present, and replaces the
+            # peer's sole operation slot. Preserve any existing install receipt.
+            inventory = _install_inventory(env, client, staged, deadline, bound)
+            if inventory is not None:
+                failure.details["inventory_evidence"] = inventory
+        elif operation_id == previous.get("operationID"):
+            failure.details["recovery_error"] = "Guest still reports an operation from before this install"
+    except AtlasError as error:
+        if error.code == "guest_operation_failed":
+            raise
+        failure.details.update(recovery_error=str(error))
+        if is_uuid(error.details.get("operationID")):
+            failure.details["operationID"] = error.details["operationID"]
+    raise failure
+
+
 def install(env, client, source, *, select=False, identifier=None, timeout=90, expected_sha256=None):
     deadline = Deadline(timeout)
-    bound = _ready(client, deadline)
+    evidence = {}
+    bound = _ready(client, deadline, evidence=evidence)
     staged, digest = _stage(client, source)
     retained = False
     try:
@@ -261,10 +337,12 @@ def install(env, client, source, *, select=False, identifier=None, timeout=90, e
             result = _operate(client, "guest-install", "install", deadline, bound,
                               fileName=staged.name, sha256=digest)
         except AtlasError as error:
-            if error.code == "guest_outcome_unknown":
-                retained = True
-                error.details.update(incoming=str(staged), sha256=digest)
-            raise
+            if error.code != "guest_outcome_unknown":
+                raise
+            retained = True
+            error.details.update(incoming=str(staged), sha256=digest)
+            result = _recover_install(env, client, deadline, bound, evidence, staged, digest, error)
+            retained = False
         receipt = result["receipt"]
         _require(result, receipt.get("guestInstallerAccepted") is True,
                  "Guest installer acceptance is unverified")
@@ -302,7 +380,11 @@ def inventory(client, kind, *, timeout=60):
     if kind not in ("watchface", "quickapp"):
         raise AtlasError("invalid_kind", "Choose watchface or quickapp", exit_code=2)
     deadline = Deadline(timeout)
-    result = _operate(client, "guest-inventory", "inventory", deadline, _ready(client, deadline), kind=kind)
+    return _inventory(client, kind, deadline, _ready(client, deadline))
+
+
+def _inventory(client, kind, deadline, bound):
+    result = _operate(client, "guest-inventory", "inventory", deadline, bound, kind=kind)
     receipt = result["receipt"]
     entries = receipt.get("inventory")
     return _require(result, receipt.get("guestInventoryVerified") is True and receipt.get("readOnly") is True

@@ -126,7 +126,7 @@ class EvidenceTests(unittest.TestCase):
         for extra, present, source, text in (({}, False, "broker_config", "older direct log"),
                                               ({"runRoot": None}, True, "bridge_limited", "live bridge")):
             with self.subTest(extra=extra), patch.object(sim, "client_for", return_value=self.client), \
-                 patch.object(self.client, "request", side_effect=[{**raw, **extra}, {"text": "live bridge"}]):
+                 patch.object(self.client, "request", side_effect=[{**raw, **extra}, {**raw, **extra}, {"text": "live bridge"}]):
                 observed = sim.status("gui")
                 self.assertIs(observed["run_root_present"], present)
                 self.assertIsNone(observed["runRoot"])

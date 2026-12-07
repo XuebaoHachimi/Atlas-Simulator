@@ -19,6 +19,7 @@ from . import (DIR_FLAGS, AtlasError, Deadline, local_json, open_regular, path, 
 from .client import MAX_MESSAGE, Client, is_uuid, socket_info, unix_path
 from .app_store import AppStore, PROFILE, same_directory, uuid_key
 from . import app_store as app_storage
+from . import diagnostics, readiness
 from . import env as runtime_environment
 from .env import Environment
 from .instances import Instances, app_alias, matches_target
@@ -74,11 +75,25 @@ def process_identity(pid):
 
 
 def _start(client, deadline):
-    state = client.request("start", timeout=deadline.check())
+    while True:
+        try:
+            state = client.request("start", timeout=deadline.check())
+            break
+        except AtlasError as error:
+            if not (readiness.transient(error) and error.details.get("requestMayHaveBeenSent") is False):
+                raise
+            deadline.pause(.05)
     generation = state.get("generation")
     while state.get("hostProcessRunning") is True and state.get("adapterState") == "starting":
         deadline.pause(.05)
-        state = client.request("status", timeout=deadline.check())
+        try:
+            state = client.request("status", timeout=min(2, deadline.check()))
+        except AtlasError as error:
+            if not readiness.transient(error) or not deadline.remaining():
+                raise
+        else:
+            if state.get("generation") != generation:
+                break
     if (state.get("hostProcessRunning") is not True or state.get("generation") != generation
             or state.get("adapterState") not in (None, "running")):
         raise AtlasError("start_unconfirmed", "Runtime control endpoint did not become ready", receipt=state)
@@ -251,9 +266,23 @@ class Simulator:
         self.instances = Instances(self.app_store, self.registry, self.env.library,
                                    guard_removals=self._guard_sync_removals, implicit_binding=default_store)
 
-    def firmware(self, action="list", source=None, model=None):
-        if action == "list":
-            return self.env.call("library-catalog")
+    def doctor(self):
+        report = self.env.doctor()
+        try:
+            firmware = self.firmware()
+        except (AtlasError, OSError, ValueError) as error:
+            return {**report, "ok": False,
+                    "firmware_error": {"code": getattr(error, "code", "firmware_unavailable"), "message": str(error)}}
+        runtime = firmware.get("runtime", {})
+        return {**report, "ok": report["ok"] and runtime.get("ready") is True, "runtime_readiness": runtime,
+                "firmware_capabilities": firmware["firmware_capabilities"]}
+
+    def firmware(self, action="list", source=None, model=None, *, profiles=()):
+        if action in ("list", "capabilities"):
+            result = self.env.call("library-catalog")
+            reports = diagnostics.firmware_report(self.env, result["items"], profiles)
+            return {**result, **self.env.engine_selection(), "firmware_capabilities": reports,
+                    "ok": result.get("ok", True) and (not profiles or all(row["available"] for row in reports.values()))}
         if action == "inspect":
             return self.env.call("library-probe", "--input", path(source))
         if action == "import":
@@ -275,13 +304,22 @@ class Simulator:
         return client
 
     def status(self, target=None, timeout=None):
-        return self.status_for(self.resolve_session(target), timeout)
+        item = self.resolve_session(target)
+        client = None if item["phase"] in _STOPPED_PHASES else self.client_for(item)
+        state = item["stopped"] if client is None else client.request("status", timeout=timeout)
+        env = self.env if item["borrowed"] or not item.get("environment") else self.env.pinned(item["environment"])
+        return {**self._status_result(item, state), **diagnostics.session_firmware(env, item, state),
+                "readiness": readiness.observe(env, client, state, item)}
 
     def status_for(self, item, timeout=None):
         if item["phase"] in _STOPPED_PHASES:
             state = item["stopped"]
         else:
             state = self.client_for(item).request("status", timeout=timeout)
+        return self._status_result(item, state)
+
+    @staticmethod
+    def _status_result(item, state):
         return {**state, "session": item, "runRoot": state.get("runRoot"),
                 "run_root_present": "runRoot" in state}
 
@@ -665,7 +703,8 @@ class Simulator:
         item = {"alias": name, "profile": profile, "instance_id": instance["uuid"] if instance else None,
                 "session": str(session), "container": str(root), "container_identity": identity,
                 "borrowed": False, "owner": "cli", "display_name": instance["display_name"] if instance else name,
-                "phase": "preparing", "start_requested": False, "environment": env.pins(),
+                "phase": "preparing", "start_requested": False,
+                "environment": {**env.pins(), "engine_source": env.engine_source},
                 "gdb": {"enabled": gdb, "port": gdb_port, "wait": gdb_wait},
                 "profile_override": profile_override,
                 "boot_overrides": {"skip_oobe": skip_oobe, "virtual_serial": virtual_serial,
@@ -750,16 +789,43 @@ class Simulator:
             deadline.check()
             item["start_requested"] = True
             self.registry.save_session(item)
-            state = _start(control, deadline)
+            try:
+                state = _start(control, deadline)
+            except AtlasError as error:
+                boot = readiness.state_layers(error.details.get("receipt", {}))
+                boot["control"].update(state="unready", code=error.code, reason=str(error))
+                error.details.update(readiness=boot)
+                raise
             item.update(phase="starting", generation=state.get("generation"))
             self.registry.save_session(item)
+            boot = readiness.state_layers(state)
             first_sequence = None
             if not gdb_wait:
                 from .vision import wait_stable_frame
-                first_sequence = wait_stable_frame(env, control, state.get("generation"), deadline)
+                try:
+                    first_sequence = wait_stable_frame(env, control, state.get("generation"), deadline)
+                except AtlasError as error:
+                    boot["first_frame"] = {"state": "pending", "code": error.code, "reason": str(error)}
+                    error.details["readiness"] = boot
+                    raise
+                boot["first_frame"] = {"state": "ready", "sequence": first_sequence}
+                if state.get("guestConnectSupported") is True:
+                    try:
+                        peer = readiness.wait_peer(control, state, deadline)
+                        boot["bluetooth"] = readiness.peer_layer(peer)
+                    except AtlasError as error:
+                        boot["bluetooth"] = {"state": "pending", **error.details.get("bluetooth", {}),
+                                             "code": error.code, "reason": str(error)}
+                        error.details["readiness"] = boot
+                        raise
+            else:
+                boot["first_frame"] = {"state": "debugger_wait"}
+                if state.get("guestConnectSupported") is True:
+                    boot["bluetooth"] = {"state": "debugger_wait"}
             item["phase"] = "running"
             self.registry.save_session(item)
-            return {"status": "started", "session": item, "state": state, "first_frame_sequence": first_sequence}
+            return {"status": "started", "session": item, "state": state, "first_frame_sequence": first_sequence,
+                    "readiness": boot}
         except (AtlasError, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
             if (isinstance(error, AtlasError) and error.code == "virtual_identity_unsupported"
                     and item["phase"] == "prepared" and item.get("transaction_id")):

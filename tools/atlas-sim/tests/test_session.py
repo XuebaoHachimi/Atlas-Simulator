@@ -1264,6 +1264,39 @@ class PreparationTests(unittest.TestCase):
                  patch("atlas_sim.vision.wait_stable_frame", return_value=5):
                 self.assertEqual(self.sim.up(alias, **extra)["first_frame_sequence"], 5)
 
+    def test_up_waits_for_frame_then_pairable_hci_without_sending_connect(self):
+        identity = {"serial": "SAVED", "address": "02:11:22:33:44:55"}
+        saved = {"skipOOBE": True, "virtualIdentity": identity}
+        host = {"generation": 7, "hostProcessRunning": True, "adapterState": "running",
+                "guestConnectSupported": True, "profileID": "profile"}
+        peer = {"generation": 2, "profileID": "profile", "connectAvailable": True, "authPhase": "idle"}
+        events = []
+
+        def frame(*_args):
+            events.append("frame")
+            return 5
+
+        def request(command, **_kwargs):
+            events.append(command)
+            if command == "status":
+                return host
+            self.assertEqual(command, "guest-status")
+            if events.count(command) == 1:
+                raise AtlasError("guest_transport", "HCI endpoint still starting")
+            return peer
+
+        self.sim.registry.create("ready-boot", "profile")
+        with patch("atlas_sim.env.Environment.call", side_effect=self._prepare(True, saved, identity)), \
+             patch("atlas_sim.session.subprocess.Popen", return_value=MagicMock(pid=41200)), \
+             patch("atlas_sim.session.reap_in_background"), patch("atlas_sim.session.process_identity", return_value=None), \
+             patch("atlas_sim.session._start", return_value=host), patch.object(Client, "request", side_effect=request), \
+             patch("atlas_sim.vision.wait_stable_frame", side_effect=frame), patch("atlas_sim.time.sleep"):
+            result = self.sim.up("ready-boot")
+        self.assertEqual(events, ["frame", "guest-status", "status", "guest-status", "status"])
+        self.assertEqual(result["first_frame_sequence"], 5)
+        self.assertEqual(result["readiness"]["host_generation"], 7)
+        self.assertEqual(result["readiness"]["bluetooth"]["state"], "pairing_available")
+
     def test_wrong_boot_descriptor_or_identity_blocks_launch(self):
         identity = {"serial": "EXPECTED", "address": "02:11:22:33:44:55"}
         saved = {"skipOOBE": False, "virtualIdentity": identity}

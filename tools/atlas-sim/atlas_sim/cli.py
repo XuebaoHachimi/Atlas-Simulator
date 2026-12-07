@@ -35,6 +35,7 @@ def parser():
     top.add_parser("doctor", help="Check toolchain paths")
     entries = group("firmware", "List, inspect or import firmware")
     entries.add_parser("list")
+    entries.add_parser("capabilities", help="Check exact firmware profiles offline").add_argument("profiles", nargs="*")
     for name in ("inspect", "import"):
         item = entries.add_parser(name)
         item.add_argument("source")
@@ -210,9 +211,10 @@ def run(sim, args):
     target = getattr(args, "target", None) or args.session
     env = sim.env
     if cmd == "doctor":
-        return env.doctor()
+        return sim.doctor()
     if cmd == "firmware":
-        return sim.firmware(act, getattr(args, "source", None), getattr(args, "model", None))
+        return sim.firmware(act, getattr(args, "source", None), getattr(args, "model", None),
+                            profiles=getattr(args, "profiles", ()))
     if cmd == "instance":
         if act == "create":
             return sim.instances.create(args.alias, args.profile, sync=not args.no_sync_app)

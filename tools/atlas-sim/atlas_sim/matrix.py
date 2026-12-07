@@ -192,7 +192,7 @@ def preflight(simulator, recipe):
     if any(key not in capabilities for key in ("nandPersistence", "norPersistence", "virtualPeer")):
         raise AtlasError("matrix_storage", "Engine lacks persistent NAND/NOR or virtual Bluetooth")
     module = env.module("firmware_catalog")
-    catalog = module.FirmwareCatalog(env.engine.parent / "Firmware", env.library,
+    catalog = module.FirmwareCatalog(env.firmware_catalog, env.library,
                                      distribution="public" if runtime.get("profile") == "public" else "local")
     models, profiles, errors, resolved_profiles = [], [], [], []
     for row in config["devices"]:
